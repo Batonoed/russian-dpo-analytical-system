@@ -1,0 +1,144 @@
+"""Удаление персональных данных из вакансии и признаки требований к обучению.
+
+Два признака, по закону это разные виды обучения. «Требуется ДПО» (requires_dpo), включая медицинские
+должности, где аккредитация обязательна, и «требуется профобучение или допуск» (requires_training).
+При изменении словаря увеличивается RULES_VERSION, и признаки загруженных вакансий пересчитываются.
+"""
+from __future__ import annotations
+
+import re
+
+RULES_VERSION = "2026-09-18"
+
+_I = re.I
+
+# Код маркера → регулярное выражение
+DPO_MARKERS: dict[str, re.Pattern] = {
+    "повышение_квалификации": re.compile(r"повышени\w*\s+(сво\w+\s+)?квалификаци(?!\w*\s+(рабоч|кадр|персонал|работник|сотрудник|педагог|воспитател|учител))", _I),
+    "переподготовка": re.compile(r"переподготовк(?!\w*\s+рабоч)", _I),
+    "дпо": re.compile(r"дополнительн\w*\s+профессиональн\w*\s+(образовани|программ|обучени)|\bдпо\b", _I),
+    "сертификат_специалиста": re.compile(
+        r"сертификат\w*\s+(специалист|аккредитаци|по\s+специальност)|свидетельств\w*\s+об\s+аккредитаци|"
+        r"(?<!государственн\w\w\s)аккредитаци\w*\s+(специалист|по\s+специальност)|периодическ\w*\s+аккредитаци|"
+        r"сертификат\w*\s*(/|или)\s*аккредитаци|аккредитаци\w*\s*(/|или)\s*сертификат", _I),
+}
+
+# Сертификат или аккредитация без уточнения считаются ДПО только в медицинском контексте
+GENERIC_CERT = re.compile(r"(?<!государственн\w\w\s)(?<!государственной\s)\bаккредитаци|"
+                          r"(действующ|наличи)\w*\s+(\w+\s+)?сертификат|сертификат\w*\s+(по\s+\w+|[«\"])", _I)
+MEDICAL_CONTEXT = re.compile(r"медицин|врач|сестр|фельдшер|фармац|провизор|лечебн|сестринск|педиатр|терапи|"
+                             r"стоматолог|акушер|массаж|здравоохранени|пациент", _I)
+
+MEDICAL_POSITION = re.compile(
+    r"врач|фельдшер|медицинск\w*\s+(сестр|брат)|мед\.?\s*сестр|медсестр|медбрат|акушер|провизор|фармацевт|"
+    r"лаборант\w*\s+(медицинск|клинико|клиническ)|медицинск\w*\s+(лабораторн\w*\s+)?техник|рентгенолаборант|"
+    r"зубн\w*\s+(врач|техник)|стоматолог|медицинск\w*\s+статистик|инструктор\w*\s*-?\s*методист\w*\s+по\s+лечебн", _I)
+NOT_MEDICAL_POSITION = re.compile(r"ветерин|ветврач|младш\w*\s+медицинск|санитар|регистратор", _I)
+
+TRAINING_MARKERS: dict[str, re.Pattern] = {
+    "удостоверение": re.compile(
+        r"удостоверени\w*\s+(о(?!\s+повышени)|об|на|по|стропальщик|тракторист|машинист|водител\w*\s+(погрузчик|электропогрузчик)|"
+        r"электромонт|сварщик|рабоч|оператор|крановщик|частн|установленного)|"
+        r"наличи\w*\s+(\w+\s+)?удостоверени|(квалификационн|стропальн|профессиональн|действующ)\w*\s+удостоверени|корочк", _I),
+    "группа_допуска": re.compile(
+        r"(групп\w*|гр\.)\s+(допуска\s+)?(по\s+)?(электро)?безопасност|групп\w*\s+допуска|"
+        r"допуск\w*\s+(к\s+работ\w*\s+(на\s+высот|в\s+электроустановк)|по\s+электробезопасност|к\s+верхолаз)", _I),
+    "аттестация": re.compile(
+        r"аттестаци\w*\s+(в\s+области|по\s+промышленн|ростехнадзор|накс|пнаэ)|\bнакс\b|аттестованн\w*\s+сварщик", _I),
+    "профобучение": re.compile(
+        r"профессиональн\w*\s+обучени|свидетельств\w*\s+о\s+(профессии|присвоении\s+квалификации)|"
+        r"(переподготовк|повышени\w*\s+квалификаци)\w*\s+рабоч|профессиональной\s+подготовки\s+по\s+професси|"
+        r"квалификационн\w*\s+свидетельств|свидетельств\w*\s+о\s+(прохождении|подготовк)|документ\w*\s+о\s+квалификаци", _I),
+}
+
+# Не требование – водительское удостоверение и удостоверение личности
+NOT_TRAINING = re.compile(r"водительск|личност|прав\w*\s+управлени\w*\s+(автомоб|транспорт|тс\b|легков|грузов)|"
+                          r"удостоверени\w*\s+водител(?!\w*\s+(погрузчик|электропогрузчик))|"
+                          r"удостоверени\w*\s+о\s+(повышени|профессиональн\w*\s+переподготовк)", _I)
+TRACTOR = re.compile(r"тракторист|самоходн|погрузчик", _I)
+
+# Предложение работодателя или обязанность обучать других – не требование к кандидату
+OFFER_BEFORE = re.compile(r"(для|возможн\w*|оплат\w*|оплачива\w*|за\s+сч[её]т\s+\w+|предоставля\w*|организ\w*|"
+                          r"проход\w*\s+за\s+сч[её]т|обучени\w*\s+и|стремлени\w*|готовност\w*|способств\w*|обеспечива\w*|"
+                          r"контрол\w*|проводит|работ\w*\s+по|обучим|поможем|получишь|получите|бесплатн\w*|проведени\w*)"
+                          r"\s*(\w+\s+){0,2}$"
+                          # обязанность работника, а не условие приёма
+                          r"|(проходит|прохождени\w*|посеща\w*|посещени\w*)\s+(\w+\s+){0,3}курс\w*\s+$", _I)
+OFFER_AFTER = re.compile(r"^\W*(\w+\s+){0,5}(за\s+сч[её]т\s+(работодател|компани|предприяти|организаци|средств)|"
+                         r"бесплатн|оплачива)", _I)
+# Последний заголовок раздела перед совпадением решает, требование это или условие работы
+SECTION = re.compile(r"\b(требования(\s+к\s+кандидат\w*)?|мы\s+ожидаем|что\s+мы\s+ж[её]д[её]м(\s+от\s+\w+)?|"
+                     r"условия(\s+работы)?|мы\s+предлагаем|предлагаем|преимуществ\w*(\s+работы)?(\s+\S+){0,4}|"
+                     r"гарантируем|мы\s+да[её]м|льготы|бонусы)\s*:", _I)
+OFFER_SECTION = re.compile(r"^(условия|мы\s+предлагаем|предлагаем|преимуществ|гарантируем|мы\s+да[её]м|льготы|бонусы)", _I)
+
+EDUCATION_FIELDS = ("requirements", "qualification", "duty")
+
+
+def _text(vacancy: dict) -> str:
+    return " ".join(str(vacancy.get(field) or "") for field in EDUCATION_FIELDS)
+
+
+def _is_offer(text: str, start: int, end: int) -> bool:
+    if OFFER_BEFORE.search(text[max(0, start - 60): start]) or OFFER_AFTER.search(text[end: end + 60]):
+        return True
+    sections = list(SECTION.finditer(text, 0, start))
+    return bool(sections) and bool(OFFER_SECTION.match(sections[-1].group(0)))
+
+
+def _find(patterns: dict[str, re.Pattern], text: str, exclude=None) -> list[str]:
+    found = []
+    for code, pattern in patterns.items():
+        for match in pattern.finditer(text):
+            if _is_offer(text, match.start(), match.end()):
+                continue
+            if exclude and exclude(code, match):
+                continue
+            found.append(code)
+            break
+    return found
+
+
+def _not_training(code: str, match: re.Match) -> bool:
+    if code != "удостоверение":
+        return False
+    window = match.string[max(0, match.start() - 25): match.end() + 80]
+    return bool(NOT_TRAINING.search(window)) and not TRACTOR.search(window)
+
+
+def detect_dpo(vacancy: dict) -> list[str]:
+    text = _text(vacancy)
+    job = str(vacancy.get("job_name") or vacancy.get("job-name") or "")
+    found = _find(DPO_MARKERS, text) if text.strip() else []
+    if "сертификат_специалиста" not in found and text.strip() and MEDICAL_CONTEXT.search(text + " " + job):
+        if any(not _is_offer(text, m.start(), m.end()) for m in GENERIC_CERT.finditer(text)):
+            found.append("сертификат_специалиста")
+    if MEDICAL_POSITION.search(job) and not NOT_MEDICAL_POSITION.search(job):
+        found.append("медицинская_должность")
+    return found
+
+
+def detect_training(vacancy: dict) -> list[str]:
+    text = _text(vacancy)
+    return _find(TRAINING_MARKERS, text, _not_training) if text.strip() else []
+
+
+PII_FIELDS = ("contact_list", "contact_person")
+PII_COMPANY_FIELDS = ("email", "phone", "contact_person")
+
+
+def strip_pii(vacancy: dict) -> dict:
+    """Удаляет контакты, у ИП также наименование и ИНН (данные физического лица)."""
+    for field in PII_FIELDS:
+        vacancy.pop(field, None)
+    company = vacancy.get("company")
+    if isinstance(company, dict):
+        for field in PII_COMPANY_FIELDS:
+            company.pop(field, None)
+        inn = str(company.get("inn") or "")
+        name = str(company.get("name") or "")
+        if len(inn) == 12 or re.match(r"^\s*(ИП|индивидуальный предприниматель)\b", name, re.I):
+            for field in ("inn", "name", "ogrn", "kpp", "site", "url", "companycode"):
+                company.pop(field, None)
+            company["is_individual_entrepreneur"] = True
+    return vacancy

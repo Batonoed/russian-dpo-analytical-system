@@ -1,0 +1,57 @@
+# Конфигурация «ДПО Аналитика». Параметр переопределяется переменной окружения DPO_, например DPO_SERVER__PORT=8080
+
+server:
+  # local – только с этого компьютера, lan – из локальной сети. Настройка администратора важнее
+  access_mode: local
+  # Если порт занят, берётся ближайший свободный
+  port: 8000
+  open_browser: true
+
+database:
+  # Встроенный PostgreSQL слушает только 127.0.0.1
+  port: 55432
+  name: dpo_monitor
+
+security:
+  session_hours: 12
+  max_failed_logins: 5
+  lockout_minutes: 15
+  min_password_length: 8
+
+logging:
+  level: INFO
+
+forecast:
+  horizon_days: 28
+  backtest_origins: 6
+  origin_step_days: 7
+  # Субъект прогнозируется, если в среднем не меньше стольких ДПО-вакансий в день
+  min_daily_mean: 5
+  min_history_days: 84
+  interval_coverage: 0.8
+  # Окно обучения моделей, дней
+  windows:
+    seasonal_naive: 28
+    sarimax: 84
+    gbm: 140
+  # Поправка на смещение выжившего выключена, она усиливает шум старых дней
+  use_adjusted_history: false
+  run_after_load: true
+
+# Автоимпорт файлов внешнего сборщика вакансий при запуске и каждые check_interval_minutes.
+# directory пусто – папка последнего ручного импорта
+collector:
+  enabled: true
+  directory:
+  check_interval_minutes: 60
+
+# Прогноз месячных показателей рынка труда
+labour_forecast:
+  horizon_months: 6
+  # На коротком окне проверки различие моделей неустойчиво
+  backtest_origins: 24
+  min_history_months: 48
+  interval_coverage: 0.8
+  # Ряды субъектов выборочные, модели на них не лучше наивной
+  territory_kinds: [country, federal_district]
+  run_after_load: true

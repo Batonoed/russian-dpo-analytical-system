@@ -1,0 +1,98 @@
+-- ДПО Аналитика. Функции.
+
+create or replace function app.set_updated_at() returns trigger
+language plpgsql as $$
+begin
+    new.updated_at := now();
+    return new;
+end;
+$$;
+
+-- Первый администратор создаётся только в пустой системе.
+-- SECURITY DEFINER, чтобы у роли входа не было права вставки в app.users
+create or replace function app.create_first_admin(p_login text, p_password_hash text) returns bigint
+language plpgsql
+security definer
+set search_path = app, pg_temp
+as $$
+declare
+    v_id bigint;
+begin
+    perform pg_advisory_xact_lock(hashtext('app.create_first_admin'));
+    if exists (select 1 from app.users) then
+        raise exception 'Первичная настройка уже выполнена' using errcode = 'P0001';
+    end if;
+    insert into app.users (login, password_hash, role_code)
+    values (p_login, p_password_hash, 'admin')
+    returning id into v_id;
+    return v_id;
+end;
+$$;
+
+revoke all on function app.create_first_admin(text, text) from public;
+
+-- Контроль качества
+
+-- Допуск при сравнении с суммой, так как показатели 1-ПК публикуются округлёнными
+create or replace function meta.control_tolerance(p_target numeric) returns numeric
+language sql immutable as $$
+    select greatest(0.5, 0.0005 * abs(coalesce(p_target, 0)));
+$$;
+
+-- Итог минус сумма слагаемых в своде 1-ПК, null без итога и слагаемых.
+-- Для rows_sum и row_le p_index – графа, для cols_sum и col_le – строка
+create or replace function meta.control_sum_deviation(p_year integer, p_territory text, p_section text, p_kind text,
+                                                      p_target integer, p_parts integer[], p_index integer)
+returns numeric
+language sql stable as $$
+    with cells as (
+        select case when p_kind in ('rows_sum', 'row_le') then row_no else col_no end as position, value
+          from core.form_1pk_values
+         where year = p_year and territory_code = p_territory and section_code = p_section
+           and (case when p_kind in ('rows_sum', 'row_le') then col_no else row_no end) = p_index)
+    select case when count(*) filter (where position = any(p_parts)) = 0 then null
+                else max(value) filter (where position = p_target) - coalesce(sum(value) filter (where position = any(p_parts)), 0)
+           end
+      from cells
+    having max(value) filter (where position = p_target) is not null;
+$$;
+
+-- Общая причина однотипных нарушений для разбора группой. Для 1-ПК – графа бланка
+-- (у соотношений по графам – строка), для вакансий – работодатель, для рынка труда – показатель
+create or replace function meta.quarantine_cause(p_object_table text, p_kind text, p_record_key jsonb, p_employer text)
+returns text
+language sql immutable as $$
+    select case p_object_table
+        when 'core.form_1pk_values' then case when p_kind in ('cols_sum', 'col_le') then 'row:' || (p_record_key ->> 'row_no')
+                                              else 'col:' || (p_record_key ->> 'col_no') end
+        when 'core.vacancies' then 'employer:' || coalesce(nullif(btrim(p_employer), ''), '?')
+        when 'core.labour_values' then 'indicator:' || (p_record_key ->> 'indicator_code')
+    end;
+$$;
+
+create or replace function meta.quality_status(p_failed bigint, p_severity text) returns text
+language sql immutable as $$
+    select case when p_failed = 0 then 'passed' when p_severity = 'error' then 'failed' else 'warning' end;
+$$;
+
+-- Пользователь приложения текущей транзакции (задаёт API)
+create or replace function meta.current_app_user() returns bigint
+language sql stable as $$
+    select nullif(current_setting('dpo.user_id', true), '')::bigint;
+$$;
+
+-- Профессия по названию вакансии без уточнений в скобках, разряда и доли ставки.
+-- Кириллица переводится в нижний регистр через translate, так как в локали C lower() её не обрабатывает
+create or replace function mart.profession_name(p_job text) returns text
+language sql immutable as $$
+    select nullif(translate(left(x, 1), 'абвгдеёжзийклмнопрстуфхцчшщъыьэюяabcdefghijklmnopqrstuvwxyz',
+                                        'АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯABCDEFGHIJKLMNOPQRSTUVWXYZ') || substr(x, 2), '')
+      from (select btrim(regexp_replace(regexp_replace(regexp_replace(regexp_replace(
+                   translate(coalesce(p_job, ''), 'АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯABCDEFGHIJKLMNOPQRSTUVWXYZ',
+                                                  'абвгдеёжзийклмнопрстуфхцчшщъыьэюяabcdefghijklmnopqrstuvwxyz'),
+                   '\([^)]*\)|\[[^]]*\]', ' ', 'g'),
+                   '(\d+\s*[-–]?\s*)+(разряд[а-яё]*|р\.)([\s-]*\d+\s*(разряд[а-яё]*)?)*|(на\s+)?\d+([.,]\d+)?\s*ставк[а-яё]*'
+                   '|(по\s+)?(внешнему|внутреннему)?\s*совместительств[а-яё]*|\*+', ' ', 'g'),
+                   '\s+', ' ', 'g'),
+                   '[\s,.;:/–-]+$', ''), ' ,.;:/–-') as x) s;
+$$;

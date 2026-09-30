@@ -1,0 +1,919 @@
+-- ДПО Аналитика. Хранимые процедуры.
+
+-- Пересчёт витрин одной транзакцией, дашборды не видят частично пересчитанных витрин
+create or replace procedure mart.refresh_all()
+language plpgsql
+as $$
+declare
+    v_started        timestamptz := clock_timestamp();
+    v_training_year  integer;
+    v_demand_to      date;
+    v_demand_from    date;
+    -- «Сегодня» по Москве, сервер работает в UTC
+    v_today          date := ((now() at time zone 'UTC') + interval '3 hours')::date;
+    v_collection_start date;
+    v_min_cell       integer := 30;   -- ДПО-вакансий в паре субъект × раздел для оценки обеспеченности
+    v_min_regions    integer := 5;    -- субъектов в разделе для медианы
+    v_min_group      integer := 10;   -- вакансий в каждой группе профессии
+    v_last_complete  date;
+begin
+    perform pg_advisory_xact_lock(hashtext('mart.refresh'));
+
+    delete from mart.dim_territory;
+    insert into mart.dim_territory (code, name, kind, federal_district_code, federal_district_name)
+    select t.code, t.name, t.kind,
+           case t.kind when 'region' then p.code when 'federal_district' then t.code end,
+           case t.kind when 'region' then p.name when 'federal_district' then t.name end
+      from core.territories t
+      left join core.territories p on p.code = t.parent_code;
+
+    delete from mart.dim_okved;
+    insert into mart.dim_okved (row_no, okved_section, name)
+    select r.row_no, chr(ascii('A') + r.row_no - 2), r.name
+      from core.form_rows r
+     where r.section_code = '2.3.1' and r.row_no between 2 and 22
+       and r.version_id = (select max(version_id) from core.form_submissions);
+
+    -- Начало непрерывного наблюдения – дата первого полного среза
+    select ((min(first_seen_at) at time zone 'UTC') + interval '3 hours')::date into v_collection_start from core.vacancies;
+
+    -- Новые вакансии по дате публикации. Профобучение считается без вакансий, где требуется и ДПО
+    delete from mart.vacancy_daily;
+    insert into mart.vacancy_daily (day, territory_code, federal_district_code, new_vacancies, new_dpo_vacancies,
+                                    new_work_places, new_dpo_work_places, new_training_vacancies)
+    select v.creation_date, v.territory_code, t.parent_code,
+           count(*),
+           count(*) filter (where v.requires_dpo),
+           coalesce(sum(coalesce(v.work_places, 1)), 0),
+           coalesce(sum(coalesce(v.work_places, 1)) filter (where v.requires_dpo), 0),
+           count(*) filter (where v.requires_training and not v.requires_dpo)
+      from core.vacancies_effective v
+      join core.territories t on t.code = v.territory_code
+     where v.creation_date between date '2015-01-01' and v_today
+     group by v.creation_date, v.territory_code, t.parent_code;
+
+    -- Поправка на смещение выжившего для дней до начала непрерывного наблюдения (core.vacancy_survival)
+    update mart.vacancy_daily d
+       set new_dpo_vacancies_adj = round(d.new_dpo_vacancies / greatest(s.survival, 0.02), 2),
+           new_vacancies_adj = round(d.new_vacancies / greatest(s.survival, 0.02), 2)
+      from core.vacancy_survival s
+     where s.age_days = least(v_collection_start - d.day, (select max(age_days) from core.vacancy_survival))
+       and d.day < v_collection_start;
+    update mart.vacancy_daily
+       set new_dpo_vacancies_adj = new_dpo_vacancies, new_vacancies_adj = new_vacancies
+     where new_dpo_vacancies_adj is null;
+
+    delete from mart.vacancy_monthly_okved;
+    insert into mart.vacancy_monthly_okved (month, territory_code, okved_row_no, vacancies, dpo_vacancies, training_vacancies)
+    select date_trunc('month', v.creation_date)::date, v.territory_code, coalesce(s.okved_row_no, 0),
+           count(*), count(*) filter (where v.requires_dpo), count(*) filter (where v.requires_training and not v.requires_dpo)
+      from core.vacancies_effective v
+      left join core.specialisation_okved s on s.specialisation = v.specialisation
+     where v.territory_code is not null and v.creation_date between date '2015-01-01' and v_today
+     group by 1, 2, 3;
+
+    -- Спрос по видам требований и профессиям
+    delete from mart.demand_requirements;
+    insert into mart.demand_requirements (day, territory_code, federal_district_code, feature, requirement, vacancies)
+    select v.creation_date, v.territory_code, t.parent_code, f.feature, f.marker, count(*)
+      from core.vacancies_effective v
+      join core.territories t on t.code = v.territory_code
+      cross join lateral (
+            select 'dpo' as feature, m as marker from unnest(v.dpo_markers) m
+             where v.requires_dpo and (m <> 'медицинская_должность' or cardinality(v.dpo_markers) = 1)
+            union all
+            select 'training', m from unnest(v.training_markers) m
+             where v.requires_training and not v.requires_dpo) f
+     where v.creation_date between date '2015-01-01' and v_today
+     group by 1, 2, 3, 4, 5;
+
+    delete from mart.demand_professions;
+    insert into mart.demand_professions (day, territory_code, federal_district_code, feature, profession, vacancies)
+    select day, territory_code, federal_district_code, feature, profession, count(*)
+      from (select v.creation_date as day, v.territory_code, t.parent_code as federal_district_code,
+                   case when v.requires_dpo then 'dpo' else 'training' end as feature,
+                   coalesce(nullif(nullif(v.typical_position, 'Ничего не выбрано'), ''), mart.profession_name(v.job_name), 'Не указана') as profession
+              from core.vacancies_effective v
+              join core.territories t on t.code = v.territory_code
+             where (v.requires_dpo or v.requires_training)
+               and v.creation_date between date '2015-01-01' and v_today) x
+     group by 1, 2, 3, 4, 5;
+
+    -- Обучение по разделам ОКВЭД, графа 3 – программы, графа 4 – обучено
+    delete from mart.training_okved;
+    insert into mart.training_okved (year, territory_code, okved_row_no, program_type, programs, trained)
+    select f.year, f.territory_code, f.row_no,
+           case f.section_code when '2.3.1' then 'ПК' else 'ПП' end,
+           coalesce(max(f.value) filter (where f.col_no = 3), 0),
+           coalesce(max(f.value) filter (where f.col_no = 4), 0)
+      from core.form_1pk_values_effective f
+     where f.section_code in ('2.3.1', '2.3.2') and f.row_no between 2 and 22 and f.col_no in (3, 4)
+     group by f.year, f.territory_code, f.row_no, f.section_code;
+
+    -- Доли обучения (последний год 1-ПК) и спроса (365 дней) по разделам ОКВЭД
+    select max(year) into v_training_year from mart.training_okved;
+    select max(creation_date) into v_demand_to from core.vacancies_effective where creation_date <= v_today;
+    v_demand_from := v_demand_to - 364;
+
+    delete from mart.alignment_okved;
+    delete from mart.alignment_index;
+    delete from mart.training_coverage;
+    if v_training_year is not null and v_demand_to is not null then
+        with training as (
+            select territory_code, okved_row_no, sum(trained) as trained
+              from mart.training_okved where year = v_training_year
+             group by territory_code, okved_row_no),
+        demand_region as (
+            select v.territory_code, s.okved_row_no, count(*) as dpo_vacancies
+              from core.vacancies_effective v join core.specialisation_okved s on s.specialisation = v.specialisation
+             where v.requires_dpo and s.okved_row_no is not null and v.territory_code is not null
+               and v.creation_date between v_demand_from and v_demand_to
+             group by v.territory_code, s.okved_row_no),
+        demand as (
+            select territory_code, okved_row_no, dpo_vacancies from demand_region
+            union all
+            select t.parent_code, d.okved_row_no, sum(d.dpo_vacancies)
+              from demand_region d join core.territories t on t.code = d.territory_code
+             where t.kind = 'region' and t.parent_code is not null
+             group by t.parent_code, d.okved_row_no
+            union all
+            select 'RU', okved_row_no, sum(dpo_vacancies) from demand_region group by okved_row_no),
+        grid as (
+            select t.territory_code, o.row_no as okved_row_no
+              from (select distinct territory_code from training) t cross join mart.dim_okved o),
+        joined as (
+            select g.territory_code, g.okved_row_no,
+                   coalesce(tr.trained, 0) as trained, coalesce(d.dpo_vacancies, 0)::integer as dpo_vacancies
+              from grid g
+              left join training tr using (territory_code, okved_row_no)
+              left join demand d using (territory_code, okved_row_no))
+        insert into mart.alignment_okved (territory_code, okved_row_no, training_year, demand_from, demand_to,
+                                          trained, training_share, dpo_vacancies, demand_share, gap)
+        select territory_code, okved_row_no, v_training_year, v_demand_from, v_demand_to,
+               trained, trained / nullif(sum(trained) over w, 0),
+               dpo_vacancies, dpo_vacancies::numeric / nullif(sum(dpo_vacancies) over w, 0),
+               dpo_vacancies::numeric / nullif(sum(dpo_vacancies) over w, 0) - trained / nullif(sum(trained) over w, 0)
+          from joined
+        window w as (partition by territory_code);
+
+        insert into mart.alignment_index (territory_code, training_year, demand_from, demand_to, trained_total,
+                                          dpo_vacancies_total, mismatch_index, top_deficit_okved)
+        select a.territory_code, v_training_year, v_demand_from, v_demand_to, sum(a.trained), sum(a.dpo_vacancies),
+               case when sum(a.trained) > 0 and sum(a.dpo_vacancies) > 0
+                    then round(0.5 * sum(abs(a.gap)), 4) end,
+               (array_agg(a.okved_row_no order by a.gap desc nulls last))[1]
+          from mart.alignment_okved a
+         group by a.territory_code;
+
+        -- В рейтинге только субъекты с достаточным спросом, иначе доли неустойчивы
+        update mart.alignment_index i set rank_desc = r.rn
+          from (select territory_code, rank() over (order by mismatch_index desc) as rn
+                  from mart.alignment_index i2
+                  join core.territories t on t.code = i2.territory_code
+                 where t.kind = 'region' and mismatch_index is not null and dpo_vacancies_total >= 100) r
+         where r.territory_code = i.territory_code;
+
+        -- Обеспеченность – обученных на ДПО-вакансию относительно медианы субъектов в разделе ОКВЭД.
+        -- Субъекты без данных 1-ПК не участвуют
+        with demand as (
+            select v.territory_code, s.okved_row_no, count(*) as d
+              from core.vacancies_effective v join core.specialisation_okved s on s.specialisation = v.specialisation
+             where v.requires_dpo and s.okved_row_no is not null and v.territory_code is not null
+               and v.creation_date between v_demand_from and v_demand_to
+             group by 1, 2),
+        training as (
+            select territory_code, okved_row_no, sum(trained) as t
+              from mart.training_okved where year = v_training_year group by 1, 2),
+        regions as (
+            select d.territory_code, t0.parent_code, d.okved_row_no, d.d, coalesce(tr.t, 0) as t
+              from demand d
+              join core.territories t0 on t0.code = d.territory_code and t0.kind = 'region'
+              left join training tr using (territory_code, okved_row_no)
+             where exists (select 1 from training x where x.territory_code = d.territory_code)),
+        districts as (
+            select parent_code as territory_code, okved_row_no, sum(d) as d, sum(t) as t
+              from regions where parent_code is not null group by 1, 2),
+        cells as (
+            select territory_code, 'region' as kind, okved_row_no, d, t from regions where d >= v_min_cell
+            union all
+            select territory_code, 'federal_district', okved_row_no, d, t from districts where d >= v_min_cell),
+        base as (
+            select okved_row_no, percentile_cont(0.5) within group (order by t / d) as b, count(*) as n
+              from cells where kind = 'region' group by 1)
+        insert into mart.training_coverage (territory_code, kind, okved_row_no, training_year, demand_from, demand_to, trained,
+                                            dpo_vacancies, trained_per_vacancy, base_per_vacancy, log2_ratio, regions_in_section)
+        select c.territory_code, c.kind, c.okved_row_no, v_training_year, v_demand_from, v_demand_to, c.t, c.d,
+               round(c.t / c.d, 4), round(b.b::numeric, 4),
+               case when c.t > 0 and b.b > 0 then round((ln(c.t / c.d / b.b::numeric) / ln(2))::numeric, 4) end,
+               b.n
+          from cells c join base b using (okved_row_no)
+         where b.n >= v_min_regions;
+
+        update mart.training_coverage c set rank_in_section = r.rn
+          from (select territory_code, okved_row_no,
+                       rank() over (partition by okved_row_no order by trained_per_vacancy) as rn
+                  from mart.training_coverage where kind = 'region') r
+         where r.territory_code = c.territory_code and r.okved_row_no = c.okved_row_no;
+    end if;
+
+    delete from mart.key_rate_daily;
+    insert into mart.key_rate_daily (day, rate, is_change_day)
+    select d::date, k.rate, coalesce(k.rate is distinct from lag(k.rate) over (order by d), false)
+      from generate_series((select min(rate_date) from core.key_rate), v_today, interval '1 day') d
+      cross join lateral (select rate from core.key_rate where rate_date <= d::date order by rate_date desc limit 1) k;
+
+    delete from mart.labour_monthly;
+    insert into mart.labour_monthly (indicator_code, indicator_name, unit, territory_code, territory_name, kind, period, value)
+    select v.indicator_code, i.name, i.unit, v.territory_code, t.name, t.kind, v.period, v.value
+      from core.labour_values v
+      join core.labour_indicators i on i.code = v.indicator_code
+      join core.territories t on t.code = v.territory_code;
+
+    -- День полон, если вакансии получены после 14:00 МСК следующего дня (как в forecast/service.py)
+    delete from mart.data_status;
+    insert into mart.data_status (refreshed_at, vacancies_last_seen_at, vacancies_last_complete_day, training_year,
+                                  demand_from, demand_to, collection_start_day, coverage_min_vacancies)
+    select now(), s.last_seen,
+           least(((s.last_seen at time zone 'UTC') + interval '3 hours' - interval '14 hours')::date - 1,
+                 (select max(day) from mart.vacancy_daily)),
+           v_training_year, v_demand_from, v_demand_to, v_collection_start, v_min_cell
+      from (select max(last_seen_at) as last_seen from core.vacancies) s;
+
+    -- Надбавка за ДПО внутри профессии против вакансий без требований обучения.
+    -- Зарплата – середина вилки, значения вне 10 тыс. – 1 млн руб. отбрасываются
+    delete from mart.salary_premium;
+    if v_demand_to is not null then
+        with base as (
+            select v.territory_code, t.parent_code as fd,
+                   coalesce(nullif(nullif(v.typical_position, 'Ничего не выбрано'), ''), mart.profession_name(v.job_name)) as profession,
+                   v.requires_dpo,
+                   coalesce((v.salary_min + v.salary_max) / 2.0, v.salary_min, v.salary_max) as salary
+              from core.vacancies_effective v
+              join core.territories t on t.code = v.territory_code
+             where v.creation_date between v_demand_to - 364 and v_demand_to
+               and not (v.requires_training and not v.requires_dpo)),
+        cleaned as (select * from base where profession is not null and salary between 10000 and 1000000),
+        agg as (
+            select case when grouping(territory_code) = 0 then territory_code
+                        when grouping(fd) = 0 then fd else 'RU' end as territory_code,
+                   case when grouping(territory_code) = 0 then fd end as federal_district_code,
+                   profession,
+                   count(*) filter (where requires_dpo) as n_dpo,
+                   count(*) filter (where not requires_dpo) as n_base,
+                   percentile_cont(0.5) within group (order by salary) filter (where requires_dpo) as med_dpo,
+                   percentile_cont(0.5) within group (order by salary) filter (where not requires_dpo) as med_base
+              from cleaned
+             group by grouping sets ((profession), (fd, profession), (territory_code, fd, profession)))
+        insert into mart.salary_premium (territory_code, federal_district_code, profession, days, vacancies_dpo,
+                                         vacancies_base, median_dpo, median_base, premium)
+        select territory_code, federal_district_code, profession, 365, n_dpo, n_base,
+               round(med_dpo::numeric), round(med_base::numeric), round((med_dpo / med_base - 1)::numeric, 4)
+          from agg
+         where territory_code is not null and n_dpo >= v_min_group and n_base >= v_min_group and med_base > 0;
+    end if;
+
+    -- Аномалии спроса – факт вне интервала самого позднего прогноза, для которого день был будущим
+    select vacancies_last_complete_day into v_last_complete from mart.data_status;
+    delete from mart.demand_anomalies;
+    if v_last_complete is not null then
+        with days as (
+            select day, territory_code, federal_district_code, new_dpo_vacancies as actual
+              from mart.vacancy_daily where day between v_last_complete - 89 and v_last_complete),
+        actual as (
+            select day, territory_code, federal_district_code, actual from days
+            union all
+            select day, federal_district_code, null, sum(actual) from days
+             where federal_district_code is not null group by 1, 2
+            union all
+            select day, 'RU', null, sum(actual) from days group by 1),
+        picked as (
+            select distinct on (v.territory_code, v.day)
+                   v.territory_code, v.day, v.yhat, v.yhat_lower, v.yhat_upper, v.forecast_run_id
+              from mart.forecast_values v
+              join meta.forecast_runs r on r.id = v.forecast_run_id
+             where v.is_selected and r.status = 'success' and r.target = 'new_dpo_vacancies'
+               and v.day between v_last_complete - 89 and v_last_complete and r.last_actual_day < v.day
+             order by v.territory_code, v.day, r.last_actual_day desc, r.id desc)
+        insert into mart.demand_anomalies (day, territory_code, federal_district_code, actual, yhat, yhat_lower,
+                                           yhat_upper, deviation, direction, forecast_run_id)
+        select a.day, a.territory_code, a.federal_district_code, a.actual, p.yhat, p.yhat_lower, p.yhat_upper,
+               case when p.yhat > 0 then round(((a.actual - p.yhat) / p.yhat)::numeric, 4) end,
+               case when p.yhat_upper is not null and a.actual > p.yhat_upper then 'above'
+                    when p.yhat_lower is not null and a.actual < p.yhat_lower then 'below' end,
+               p.forecast_run_id
+          from actual a
+          join picked p on p.territory_code = a.territory_code and p.day = a.day;
+    end if;
+
+    -- Витрины 1-ПК пересчитываются, только если изменились исходные данные
+    call mart.refresh_pk();
+
+    call mart.refresh_ops();
+
+    delete from mart.quality_summary;
+    insert into mart.quality_summary (rule_code, rule_name, check_type, severity, status, checked_count, failed_count,
+                                      failed_share, checked_at, open_quarantine)
+    select q.code, q.name, q.check_type, q.severity, r.status, r.checked_count, r.failed_count,
+           round(r.failed_count::numeric / nullif(r.checked_count, 0), 6), r.checked_at,
+           (select count(*) from meta.quarantine z where z.rule_code = q.code and z.status in ('new', 'in_review'))
+      from meta.quality_rules q
+      join lateral (select * from meta.quality_results x where x.rule_code = q.code order by x.checked_at desc, x.id desc limit 1) r on true;
+
+    insert into meta.mart_refreshes (started_at, finished_at, duration_ms)
+    values (v_started, clock_timestamp(), (extract(epoch from (clock_timestamp() - v_started)) * 1000)::integer);
+end;
+$$;
+
+revoke all on procedure mart.refresh_all() from public;
+
+-- Операционные витрины. Пересчитываются и после неуспешной загрузки, чтобы сбой был виден сразу
+create or replace procedure mart.refresh_ops()
+language plpgsql
+as $$
+begin
+    -- Пересчёты витрин не должны пересекаться
+    perform pg_advisory_xact_lock(hashtext('mart.refresh'));
+    delete from mart.source_health;
+    insert into mart.source_health (source_code, source_name, is_enabled, watermark, last_run_status, last_run_at,
+                                    last_success_at, hours_since_success, runs_30d, failed_30d, success_share_30d,
+                                    received_30d, rejected_30d, rejected_share_30d, avg_duration_sec_30d)
+    select s.code, s.name, s.is_enabled, w.value, last.status, last.queued_at, ok.finished_at,
+           round(extract(epoch from (now() - ok.finished_at)) / 3600, 1),
+           coalesce(m.runs, 0), coalesce(m.failed, 0),
+           round(m.succeeded::numeric / nullif(m.finished, 0), 4),
+           coalesce(m.received, 0), coalesce(m.rejected, 0),
+           round(m.rejected::numeric / nullif(m.received, 0), 6),
+           round(m.avg_duration, 1)
+      from meta.sources s
+      left join meta.watermarks w on w.source_code = s.code
+      left join lateral (select status, queued_at from meta.load_runs r where r.source_code = s.code
+                          order by queued_at desc limit 1) last on true
+      left join lateral (select finished_at from meta.load_runs r where r.source_code = s.code
+                            and status in ('success', 'partial') order by finished_at desc limit 1) ok on true
+      left join lateral (
+            select count(*) as runs,
+                   count(*) filter (where status = 'failed') as failed,
+                   count(*) filter (where status in ('success', 'partial')) as succeeded,
+                   count(*) filter (where status in ('success', 'partial', 'failed')) as finished,
+                   sum(records_received) as received, sum(records_rejected) as rejected,
+                   avg(extract(epoch from (finished_at - started_at))) filter (where status in ('success', 'partial')) as avg_duration
+              from meta.load_runs r
+             where r.source_code = s.code and r.queued_at >= now() - interval '30 days') m on true;
+
+    delete from mart.load_runs_daily;
+    insert into mart.load_runs_daily (day, source_code, runs, failed, cancelled, received, rejected, total_duration_sec)
+    -- Москва фиксированным смещением, в сборке PostgreSQL нет базы часовых поясов
+    select ((queued_at at time zone 'UTC') + interval '3 hours')::date, source_code, count(*),
+           count(*) filter (where status = 'failed'), count(*) filter (where status = 'cancelled'),
+           sum(records_received), sum(records_rejected),
+           coalesce(sum(extract(epoch from (finished_at - started_at))), 0)
+      from meta.load_runs
+     where status not in ('queued', 'running')
+     group by 1, 2;
+end;
+$$;
+
+revoke all on procedure mart.refresh_ops() from public;
+
+-- Проверки качества после каждой загрузки и по запросу методиста.
+-- SECURITY DEFINER, чтобы методист не писал в карантин напрямую. Нарушения идут в карантин,
+-- неподтверждённые открытые случаи получают статус «устранено»
+create or replace procedure meta.run_quality_checks(p_load_run_id bigint default null, p_user_id bigint default null)
+language plpgsql
+security definer
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+    v_run      bigint;
+    v_today    date := ((now() at time zone 'UTC') + interval '3 hours')::date;
+    v_checked  bigint;
+    v_failed   bigint;
+    v_measured numeric;
+    v_details  jsonb;
+    v_params   jsonb;
+    v_year     integer;
+    v_new      integer;
+    v_resolved integer;
+    v_is_rows  boolean;
+    v_registry boolean;
+    v_targets  integer[];
+    r          record;
+begin
+    insert into meta.quality_runs (load_run_id, started_by) values (p_load_run_id, p_user_id) returning id into v_run;
+
+    create temp table if not exists tmp_q_viol (
+        rule_code text, object_table text, record_key jsonb, record_hash text, snapshot jsonb, problem text, deviation numeric
+    ) on commit drop;
+    truncate tmp_q_viol;
+
+    -- Полнота
+    if exists (select 1 from meta.quality_rules where code = 'vac_region_missing' and is_enabled) then
+        insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem)
+        select 'vac_region_missing', 'core.vacancies', jsonb_build_object('vacancy_id', v.vacancy_id),
+               jsonb_build_object('vacancy_id', v.vacancy_id, 'job_name', v.job_name, 'employer_name', v.employer_name,
+                                  'creation_date', v.creation_date, 'vacancy_url', v.vacancy_url),
+               'Не указан регион вакансии'
+          from core.vacancies v
+          join stg.trudvsem_vacancies s on s.vacancy_id = v.vacancy_id and s.date_modify = v.date_modify
+         where s.region_code_raw is null;
+        get diagnostics v_failed = row_count;
+        select count(*) into v_checked from core.vacancies;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, measured_value)
+        select v_run, code, meta.quality_status(v_failed, severity), v_checked, v_failed, round(v_failed::numeric / nullif(v_checked, 0), 6)
+          from meta.quality_rules where code = 'vac_region_missing';
+    end if;
+
+    if exists (select 1 from meta.quality_rules where code = 'vac_creation_date_missing' and is_enabled) then
+        insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem)
+        select 'vac_creation_date_missing', 'core.vacancies', jsonb_build_object('vacancy_id', vacancy_id),
+               jsonb_build_object('vacancy_id', vacancy_id, 'job_name', job_name, 'territory_code', territory_code, 'vacancy_url', vacancy_url),
+               'Не указана дата публикации'
+          from core.vacancies where creation_date is null;
+        get diagnostics v_failed = row_count;
+        select count(*) into v_checked from core.vacancies;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, measured_value)
+        select v_run, code, meta.quality_status(v_failed, severity), v_checked, v_failed, round(v_failed::numeric / nullif(v_checked, 0), 6)
+          from meta.quality_rules where code = 'vac_creation_date_missing';
+    end if;
+
+    select params into v_params from meta.quality_rules where code = 'pk_regions_complete' and is_enabled;
+    if found then
+        select max(year) into v_year from core.form_submissions;
+        if v_year is null then
+            insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, details)
+            values (v_run, 'pk_regions_complete', 'skipped', 0, 0, '{"reason": "своды 1-ПК не загружены"}');
+        else
+            select count(*) into v_checked
+              from core.form_submissions s join core.territories t on t.code = s.territory_code
+             where s.year = v_year and t.kind = 'region';
+            v_failed := greatest((v_params ->> 'expected_regions')::integer - v_checked, 0);
+            insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, measured_value, details)
+            select v_run, code, meta.quality_status(v_failed, severity), (v_params ->> 'expected_regions')::integer, v_failed, v_checked,
+                   jsonb_build_object('year', v_year, 'loaded_regions', v_checked)
+              from meta.quality_rules where code = 'pk_regions_complete';
+        end if;
+    end if;
+
+    -- Уникальность, повторные публикации
+    select params into v_params from meta.quality_rules where code = 'vac_duplicates' and is_enabled;
+    if found then
+        update core.vacancies set duplicate_of = null where duplicate_of is not null;
+        with ordered as (
+            select vacancy_id, creation_date,
+                   first_value(vacancy_id) over w as first_id,
+                   first_value(creation_date) over w as first_date
+              from core.vacancies
+             where employer_inn is not null and address is not null and creation_date is not null and territory_code is not null
+            window w as (partition by employer_inn, lower(regexp_replace(coalesce(job_name, ''), '\s+', ' ', 'g')),
+                                      territory_code, salary_min, salary_max, lower(address)
+                         order by creation_date, vacancy_id))
+        update core.vacancies v set duplicate_of = o.first_id
+          from ordered o
+         where o.vacancy_id = v.vacancy_id and o.first_id <> o.vacancy_id
+           and o.creation_date - o.first_date <= (v_params ->> 'window_days')::integer;
+        get diagnostics v_failed = row_count;
+        select count(*) into v_checked from core.vacancies where employer_inn is not null and address is not null;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, measured_value, details)
+        select v_run, code, meta.quality_status(v_failed, severity), v_checked, v_failed,
+               round(v_failed::numeric / nullif(v_checked, 0), 6),
+               jsonb_build_object('note', 'Повторы исключены из витрин (core.vacancies.duplicate_of)',
+                                  'not_compared', (select count(*) from core.vacancies where employer_inn is null or address is null))
+          from meta.quality_rules where code = 'vac_duplicates';
+    end if;
+
+    -- Допустимость значений
+    if exists (select 1 from meta.quality_rules where code = 'vac_creation_date_valid' and is_enabled) then
+        insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem)
+        select 'vac_creation_date_valid', 'core.vacancies', jsonb_build_object('vacancy_id', vacancy_id),
+               jsonb_build_object('vacancy_id', vacancy_id, 'job_name', job_name, 'creation_date', creation_date, 'vacancy_url', vacancy_url),
+               'Недопустимая дата публикации ' || creation_date
+          from core.vacancies where creation_date < date '2010-01-01' or creation_date > v_today + 1;
+        get diagnostics v_failed = row_count;
+        select count(*) into v_checked from core.vacancies where creation_date is not null;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count)
+        select v_run, code, meta.quality_status(v_failed, severity), v_checked, v_failed
+          from meta.quality_rules where code = 'vac_creation_date_valid';
+    end if;
+
+    select params into v_params from meta.quality_rules where code = 'vac_source_type_valid' and is_enabled;
+    if found then
+        select count(*), count(*) filter (where source_type is null or not (source_type = any (array(select jsonb_array_elements_text(v_params -> 'allowed')))))
+          into v_checked, v_failed from core.vacancies;
+        select coalesce(jsonb_object_agg(coalesce(source_type, '(пусто)'), n), '{}') into v_details
+          from (select source_type, count(*) as n from core.vacancies
+                 where source_type is null or not (source_type = any (array(select jsonb_array_elements_text(v_params -> 'allowed'))))
+                 group by source_type) x;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, details)
+        select v_run, code, meta.quality_status(v_failed, severity), v_checked, v_failed, jsonb_build_object('unexpected', v_details)
+          from meta.quality_rules where code = 'vac_source_type_valid';
+    end if;
+
+    -- Соответствие типов
+    select params into v_params from meta.quality_rules where code = 'load_type_conformity' and is_enabled;
+    if found then
+        with last_ok as (
+            select distinct on (source_code) source_code, records_received, records_rejected
+              from meta.load_runs where status in ('success', 'partial')
+             order by source_code, finished_at desc)
+        select count(*), count(*) filter (where records_rejected::numeric / nullif(records_received, 0) > (v_params ->> 'max_share')::numeric),
+               max(records_rejected::numeric / nullif(records_received, 0)),
+               coalesce(jsonb_object_agg(source_code, round(records_rejected::numeric / nullif(records_received, 0), 6)), '{}')
+          into v_checked, v_failed, v_measured, v_details
+          from last_ok;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, measured_value, details)
+        select v_run, code, meta.quality_status(v_failed, severity), v_checked, v_failed, round(v_measured, 6),
+               jsonb_build_object('rejected_share_by_source', v_details)
+          from meta.quality_rules where code = 'load_type_conformity';
+    end if;
+
+    -- Диапазоны
+    select params into v_params from meta.quality_rules where code = 'vac_salary_range' and is_enabled;
+    if found then
+        insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem)
+        select 'vac_salary_range', 'core.vacancies', jsonb_build_object('vacancy_id', vacancy_id),
+               jsonb_build_object('vacancy_id', vacancy_id, 'job_name', job_name, 'territory_code', territory_code,
+                                  'salary_min', salary_min, 'salary_max', salary_max, 'vacancy_url', vacancy_url),
+               'Зарплата вне допустимого диапазона, ' || coalesce(salary_min::text, '–') || ' – ' || coalesce(salary_max::text, '–')
+          from core.vacancies
+         where salary_min > (v_params ->> 'max_min')::numeric or salary_max > (v_params ->> 'max_max')::numeric;
+        get diagnostics v_failed = row_count;
+        select count(*) into v_checked from core.vacancies where salary_min is not null or salary_max is not null;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count)
+        select v_run, code, meta.quality_status(v_failed, severity), v_checked, v_failed
+          from meta.quality_rules where code = 'vac_salary_range';
+    end if;
+
+    select params into v_params from meta.quality_rules where code = 'vac_work_places_range' and is_enabled;
+    if found then
+        insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem)
+        select 'vac_work_places_range', 'core.vacancies', jsonb_build_object('vacancy_id', vacancy_id),
+               jsonb_build_object('vacancy_id', vacancy_id, 'job_name', job_name, 'territory_code', territory_code,
+                                  'work_places', work_places, 'vacancy_url', vacancy_url),
+               'Число рабочих мест вне допустимого диапазона, ' || work_places
+          from core.vacancies where work_places > (v_params ->> 'max')::integer;
+        get diagnostics v_failed = row_count;
+        select count(*) into v_checked from core.vacancies where work_places is not null;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count)
+        select v_run, code, meta.quality_status(v_failed, severity), v_checked, v_failed
+          from meta.quality_rules where code = 'vac_work_places_range';
+    end if;
+
+    select params into v_params from meta.quality_rules where code = 'labour_value_range' and is_enabled;
+    if found then
+        insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem)
+        select 'labour_value_range', 'core.labour_values',
+               jsonb_build_object('indicator_code', v.indicator_code, 'territory_code', v.territory_code, 'period', v.period),
+               jsonb_build_object('indicator_code', v.indicator_code, 'territory_code', v.territory_code,
+                                  'period', v.period, 'value', v.value),
+               format('%s, %s, %s – значение %s вне допустимого диапазона', v.indicator_code, v.territory_code, v.period, v.value)
+          from core.labour_values v
+         where v.value < 0
+            or (v.indicator_code = any (array(select jsonb_array_elements_text(v_params -> 'rate_indicators')))
+                and v.value > (v_params ->> 'rate_max')::numeric);
+        get diagnostics v_failed = row_count;
+        select count(*) into v_checked from core.labour_values;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count)
+        select v_run, code, case when v_checked = 0 then 'skipped' else meta.quality_status(v_failed, severity) end, v_checked, v_failed
+          from meta.quality_rules where code = 'labour_value_range';
+    end if;
+
+    select params into v_params from meta.quality_rules where code = 'key_rate_range' and is_enabled;
+    if found then
+        select count(*), count(*) filter (where rate < (v_params ->> 'min')::numeric or rate > (v_params ->> 'max')::numeric),
+               max(rate)
+          into v_checked, v_failed, v_measured from core.key_rate;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, measured_value)
+        select v_run, code, case when v_checked = 0 then 'skipped' else meta.quality_status(v_failed, severity) end,
+               v_checked, v_failed, v_measured
+          from meta.quality_rules where code = 'key_rate_range';
+    end if;
+
+    -- Ссылочная целостность
+    if exists (select 1 from meta.quality_rules where code = 'vac_region_reference' and is_enabled) then
+        insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem)
+        select 'vac_region_reference', 'core.vacancies', jsonb_build_object('vacancy_id', v.vacancy_id),
+               jsonb_build_object('vacancy_id', v.vacancy_id, 'job_name', v.job_name, 'region_code', s.region_code_raw,
+                                  'vacancy_url', v.vacancy_url),
+               'Код региона ' || s.region_code_raw || ' отсутствует в справочнике территорий'
+          from core.vacancies v
+          join stg.trudvsem_vacancies s on s.vacancy_id = v.vacancy_id and s.date_modify = v.date_modify
+         where v.territory_code is null and s.region_code_raw is not null;
+        get diagnostics v_failed = row_count;
+        select count(*) into v_checked from core.vacancies;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count)
+        select v_run, code, meta.quality_status(v_failed, severity), v_checked, v_failed
+          from meta.quality_rules where code = 'vac_region_reference';
+    end if;
+
+    if exists (select 1 from meta.quality_rules where code = 'vac_specialisation_reference' and is_enabled) then
+        select count(*) filter (where v.specialisation is not null),
+               count(*) filter (where v.specialisation is not null and m.specialisation is null)
+          into v_checked, v_failed
+          from core.vacancies v left join core.specialisation_okved m on m.specialisation = v.specialisation;
+        select coalesce(jsonb_object_agg(specialisation, n), '{}') into v_details
+          from (select v.specialisation, count(*) as n
+                  from core.vacancies v left join core.specialisation_okved m on m.specialisation = v.specialisation
+                 where v.specialisation is not null and m.specialisation is null
+                 group by v.specialisation order by n desc limit 50) x;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, details)
+        select v_run, code, meta.quality_status(v_failed, severity), v_checked, v_failed, jsonb_build_object('unmapped', v_details)
+          from meta.quality_rules where code = 'vac_specialisation_reference';
+    end if;
+
+    -- Актуальность
+    for r in select code, severity, params from meta.quality_rules
+              where check_type = 'freshness' and is_enabled and params ? 'source' loop
+        select round(extract(epoch from (now() - max(finished_at))) / 3600, 1) into v_measured
+          from meta.load_runs where source_code = r.params ->> 'source' and status in ('success', 'partial');
+        v_failed := case when v_measured is null or v_measured > (r.params ->> 'max_hours')::numeric then 1 else 0 end;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, measured_value, details)
+        values (v_run, r.code, meta.quality_status(v_failed, r.severity), 1, v_failed, v_measured,
+                jsonb_build_object('unit', 'часов с последней успешной загрузки'));
+    end loop;
+
+    select params into v_params from meta.quality_rules where code = 'fresh_1pk' and is_enabled;
+    if found then
+        select max(year) into v_year from core.form_submissions;
+        v_failed := case when v_year is null or v_year < extract(year from v_today)::integer - (v_params ->> 'max_lag_years')::integer then 1 else 0 end;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, measured_value)
+        select v_run, code, meta.quality_status(v_failed, severity), 1, v_failed, v_year
+          from meta.quality_rules where code = 'fresh_1pk';
+    end if;
+
+    -- Сверки 1-ПК между уровнями (РФ, округа, субъекты). Пустое поле ввода – ноль, ячейки «Х» не сравниваются,
+    -- агрегат проверяется, только если его свод за год загружен
+    if exists (select 1 from meta.quality_rules
+                where code in ('pk_regions_sum_ru', 'pk_districts_sum_ru', 'pk_regions_sum_district') and is_enabled) then
+        create temp table if not exists tmp_pk_level (
+            rule_code text, year integer, agg_code text, section_code text, row_no integer, col_no integer,
+            agg_value numeric, parts_value numeric
+        ) on commit drop;
+        truncate tmp_pk_level;
+        insert into tmp_pk_level
+        with levels as (
+            select q.code as rule_code, l.part_kind, l.agg_kind
+              from meta.quality_rules q
+              join (values ('pk_regions_sum_ru', 'region', 'country'), ('pk_districts_sum_ru', 'federal_district', 'country'),
+                           ('pk_regions_sum_district', 'region', 'federal_district')) l(code, part_kind, agg_kind) on l.code = q.code
+             where q.is_enabled),
+        parts as (
+            select lv.rule_code, f.year, case when lv.agg_kind = 'country' then 'RU' else t.parent_code end as agg_code,
+                   f.section_code, f.row_no, f.col_no, sum(f.value) as s
+              from core.form_1pk_values f
+              join core.territories t on t.code = f.territory_code
+              join levels lv on lv.part_kind = t.kind
+             group by 1, 2, 3, 4, 5, 6),
+        aggs as (
+            select lv.rule_code, f.year, f.territory_code as agg_code, f.section_code, f.row_no, f.col_no, f.value
+              from core.form_1pk_values f
+              join core.territories t on t.code = f.territory_code
+              join levels lv on lv.agg_kind = t.kind),
+        joined as (
+            select coalesce(a.rule_code, p.rule_code) as rule_code, coalesce(a.year, p.year) as year,
+                   coalesce(a.agg_code, p.agg_code) as agg_code, coalesce(a.section_code, p.section_code) as section_code,
+                   coalesce(a.row_no, p.row_no) as row_no, coalesce(a.col_no, p.col_no) as col_no,
+                   coalesce(a.value, 0) as agg_value, coalesce(p.s, 0) as parts_value
+              from aggs a
+              full join parts p on p.rule_code = a.rule_code and p.year = a.year and p.agg_code = a.agg_code
+                               and p.section_code = a.section_code and p.row_no = a.row_no and p.col_no = a.col_no)
+        select j.rule_code, j.year, j.agg_code, j.section_code, j.row_no, j.col_no, j.agg_value, j.parts_value
+          from joined j
+          join core.form_submissions s on s.year = j.year and s.territory_code = j.agg_code
+          left join core.form_cells c on c.version_id = s.version_id and c.section_code = j.section_code
+                                     and c.row_no = j.row_no and c.col_no = j.col_no
+         where coalesce(c.is_input, true);
+
+        insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem, deviation)
+        select l.rule_code, 'core.form_1pk_values',
+               jsonb_build_object('year', l.year, 'territory_code', l.agg_code, 'section_code', l.section_code,
+                                  'row_no', l.row_no, 'col_no', l.col_no),
+               jsonb_build_object('value_aggregate', l.agg_value, 'sum_parts', l.parts_value),
+               format('Раздел %s, строка %s, графа %s – свод %s %s, сумма %s %s', l.section_code, l.row_no, l.col_no,
+                      case when l.agg_code = 'RU' then 'по РФ' else 'по округу' end, l.agg_value,
+                      case when l.rule_code = 'pk_districts_sum_ru' then 'округов' else 'субъектов' end, l.parts_value),
+               l.agg_value - l.parts_value
+          from tmp_pk_level l
+         where abs(l.agg_value - l.parts_value) > meta.control_tolerance(l.agg_value);
+
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, details)
+        select v_run, q.code,
+               case when count(l.rule_code) = 0 then 'skipped'
+                    else meta.quality_status(count(l.rule_code) filter (where abs(l.agg_value - l.parts_value) > meta.control_tolerance(l.agg_value)),
+                                             q.severity) end,
+               count(l.rule_code),
+               count(l.rule_code) filter (where abs(l.agg_value - l.parts_value) > meta.control_tolerance(l.agg_value)),
+               jsonb_build_object('level', q.params ->> 'level',
+                                  'blank_as_zero', count(l.rule_code) filter (where l.agg_value = 0 or l.parts_value = 0))
+          from meta.quality_rules q
+          left join tmp_pk_level l on l.rule_code = q.code
+         where q.code in ('pk_regions_sum_ru', 'pk_districts_sum_ru', 'pk_regions_sum_district') and q.is_enabled
+         group by q.code, q.severity, q.params;
+    end if;
+
+    -- Соотношения из подписей бланка. Пустое поле – ноль. Соотношение проверяется, где итог и хотя бы
+    -- одно слагаемое – поля ввода. Для версии без разметки ячеек – только при заполненных итоге и слагаемых
+    for r in select code, severity, params from meta.quality_rules
+              where check_type = 'control_ratio' and origin = 'form_caption' and is_enabled loop
+        v_is_rows := r.params ->> 'kind' in ('rows_sum', 'row_le');
+        select exists (select 1 from core.form_cells c where c.version_id = (r.params ->> 'version_id')::bigint)
+          into v_registry;
+        select coalesce(array_agg(t.idx), '{}')
+          into v_targets
+          from (select case when v_is_rows then c.col_no else c.row_no end as idx
+                  from core.form_cells c
+                 where c.version_id = (r.params ->> 'version_id')::bigint and c.section_code = r.params ->> 'section_code'
+                   and c.is_input and (case when v_is_rows then c.row_no else c.col_no end) = (r.params ->> 'target')::integer
+                intersect
+                select case when v_is_rows then c.col_no else c.row_no end
+                  from core.form_cells c
+                 where c.version_id = (r.params ->> 'version_id')::bigint and c.section_code = r.params ->> 'section_code'
+                   and c.is_input and (case when v_is_rows then c.row_no else c.col_no end)
+                                      = any (array(select jsonb_array_elements_text(r.params -> 'parts'))::integer[])) t;
+        with cells as (
+            select f.year, f.territory_code,
+                   case when r.params ->> 'kind' in ('rows_sum', 'row_le') then f.col_no else f.row_no end as idx,
+                   case when r.params ->> 'kind' in ('rows_sum', 'row_le') then f.row_no else f.col_no end as position,
+                   f.value
+              from core.form_1pk_values f
+             where f.version_id = (r.params ->> 'version_id')::bigint
+               and f.section_code = r.params ->> 'section_code'),
+        grouped as (
+            select year, territory_code, idx,
+                   max(value) filter (where position = (r.params ->> 'target')::integer) as total,
+                   sum(value) filter (where position = any (array(select jsonb_array_elements_text(r.params -> 'parts'))::integer[])) as parts,
+                   count(*) filter (where position = any (array(select jsonb_array_elements_text(r.params -> 'parts'))::integer[])) as n_parts
+              from cells
+             group by year, territory_code, idx),
+        checked as (
+            -- без граф, исключённых методистом
+            select year, territory_code, idx, coalesce(total, 0) as total, coalesce(parts, 0) as parts from grouped
+             where idx <> all (array(select (e ->> 'index')::integer from jsonb_array_elements(r.params -> 'exceptions') e))
+               and case when v_registry then idx = any (v_targets) and (total is not null or n_parts > 0)
+                        else total is not null and n_parts > 0 end),
+        violations as (
+            insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem, deviation)
+            select r.code, 'core.form_1pk_values',
+                   jsonb_build_object('year', year, 'territory_code', territory_code, 'section_code', r.params ->> 'section_code',
+                                      'row_no', case when r.params ->> 'kind' in ('rows_sum', 'row_le') then (r.params ->> 'target')::integer else idx end,
+                                      'col_no', case when r.params ->> 'kind' in ('rows_sum', 'row_le') then idx else (r.params ->> 'target')::integer end),
+                   jsonb_build_object('total', total, 'sum_parts', parts, 'rule', r.params ->> 'expression'),
+                   format('%s – итог %s, сумма слагаемых %s', r.params ->> 'expression', total, parts),
+                   total - parts
+              from checked
+             where case when r.params ->> 'kind' in ('rows_sum', 'cols_sum')
+                        then abs(total - parts) > meta.control_tolerance(total)
+                        else total > parts + meta.control_tolerance(total) end
+            returning 1)
+        select (select count(*) from checked), (select count(*) from violations) into v_checked, v_failed;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, details)
+        values (v_run, r.code, case when v_checked = 0 then 'skipped' else meta.quality_status(v_failed, r.severity) end, v_checked, v_failed,
+                case when r.params ? 'exceptions' then jsonb_build_object('excluded', r.params -> 'exceptions') else '{}'::jsonb end);
+    end loop;
+
+    -- Синхронизация карантина
+    update tmp_q_viol set record_hash = md5(record_key::text);
+    create index on tmp_q_viol (rule_code, record_hash);
+
+    insert into meta.quarantine (rule_code, quality_run_id, object_table, record_key, record_hash, record_snapshot, problem, deviation)
+    select t.rule_code, v_run, t.object_table, t.record_key, t.record_hash, t.snapshot, t.problem, t.deviation
+      from tmp_q_viol t
+      join meta.quality_rules qr on qr.code = t.rule_code and qr.creates_quarantine
+     where not exists (
+            select 1 from meta.quarantine q
+             where q.rule_code = t.rule_code and q.record_hash = t.record_hash
+               and (q.status in ('new', 'in_review')
+                    or (q.status in ('accepted', 'corrected', 'rejected') and q.record_snapshot = t.snapshot)));
+    get diagnostics v_new = row_count;
+
+    update meta.quarantine q
+       set status = 'resolved', decision_comment = 'Нарушение не подтверждено повторной проверкой'
+     where q.status in ('new', 'in_review')
+       and exists (select 1 from meta.quality_results res where res.quality_run_id = v_run and res.rule_code = q.rule_code
+                     and res.status <> 'skipped')
+       and not exists (select 1 from tmp_q_viol t where t.rule_code = q.rule_code and t.record_hash = q.record_hash);
+    get diagnostics v_resolved = row_count;
+
+    update meta.quality_runs
+       set finished_at = clock_timestamp(),
+           rules_checked = (select count(*) from meta.quality_results where quality_run_id = v_run and status <> 'skipped'),
+           rules_failed = (select count(*) from meta.quality_results where quality_run_id = v_run and status in ('failed', 'warning')),
+           new_quarantine = v_new, resolved_quarantine = v_resolved
+     where id = v_run;
+end;
+$$;
+
+revoke all on procedure meta.run_quality_checks(bigint, bigint) from public;
+
+-- Витрины 1-ПК. Панель строится по справочнику показателей, поэтому ряд 2019–2025 сопоставим.
+-- Пустое поле ввода – 0 (blank), отклонённое методистом значение – null, «Х» в панель не входят.
+-- Остальные витрины считаются по mart.dim_pk_measure как scale × (Σ plus − Σ minus) / Σ den.
+-- Пересчёт идёт при изменении отпечатка исходных данных или при p_force
+create or replace procedure mart.refresh_pk(p_force boolean default false)
+language plpgsql
+as $$
+declare
+    v_fingerprint text;
+begin
+    select md5(concat_ws('|',
+               (select count(*) || ':' || coalesce(max(last_run_id), 0) from core.form_1pk_values),
+               (select count(*) || ':' || coalesce(max(decision_at)::text, '') from meta.quarantine
+                 where object_table = 'core.form_1pk_values' and status in ('corrected', 'rejected')),
+               (select count(*) from core.pk_indicator_cells),
+               (select count(*) from core.form_submissions),
+               (select md5(coalesce(string_agg(concat_ws(',', mart, group_code, item_code, program, item_name, unit, sort_order,
+                                                         plus_codes::text, minus_codes::text, den_codes::text, scale),
+                                               ';' order by mart, group_code, item_code, program), ''))
+                  from mart.dim_pk_measure)))
+      into v_fingerprint;
+    if not p_force and exists (select 1 from meta.mart_fingerprints where mart = 'pk' and fingerprint = v_fingerprint) then
+        return;
+    end if;
+
+    delete from mart.dim_pk_indicator;
+    insert into mart.dim_pk_indicator (code, section_code, section_title, row_no, col_no, row_name, col_caption, name, unit,
+                                       first_year, last_year, years)
+    select i.code, i.section_code, i.section_title, i.row_no, i.col_no, i.row_name, i.col_caption, i.name, i.unit,
+           min(s.year), max(s.year), count(distinct s.year)
+      from core.pk_indicators i
+      left join core.pk_indicator_cells m on m.indicator_code = i.code
+      left join (select distinct year, version_id from core.form_submissions) s on s.version_id = m.version_id
+     group by i.code;
+
+    delete from mart.pk_panel;
+    insert into mart.pk_panel (year, territory_code, indicator_code, value, value_state)
+    with decisions as (
+        select distinct on (year, territory_code, section_code, row_no, col_no)
+               (record_key ->> 'year')::integer as year, record_key ->> 'territory_code' as territory_code,
+               record_key ->> 'section_code' as section_code, (record_key ->> 'row_no')::integer as row_no,
+               (record_key ->> 'col_no')::integer as col_no, status, corrected_value
+          from meta.quarantine
+         where object_table = 'core.form_1pk_values' and status in ('corrected', 'rejected')
+         order by year, territory_code, section_code, row_no, col_no, decision_at desc)
+    select s.year, s.territory_code, m.indicator_code,
+           case d.status when 'rejected' then null when 'corrected' then d.corrected_value else coalesce(f.value, 0) end,
+           case when d.status is not null then d.status when f.value is null then 'blank' else 'reported' end
+      from core.form_submissions s
+      join core.pk_indicator_cells m on m.version_id = s.version_id
+      left join core.form_1pk_values f on f.year = s.year and f.territory_code = s.territory_code
+                                     and f.section_code = m.section_code and f.row_no = m.row_no and f.col_no = m.col_no
+      left join decisions d on d.year = s.year and d.territory_code = s.territory_code
+                           and d.section_code = m.section_code and d.row_no = m.row_no and d.col_no = m.col_no;
+
+    drop table if exists tmp_pk_measure;
+    create temp table tmp_pk_measure on commit drop as
+    with parts as (
+        select d.mart, d.group_code, d.item_code, d.program, 'plus' as role, c.code
+          from mart.dim_pk_measure d cross join lateral unnest(d.plus_codes) c(code)
+        union all
+        select d.mart, d.group_code, d.item_code, d.program, 'minus', c.code
+          from mart.dim_pk_measure d cross join lateral unnest(d.minus_codes) c(code)
+        union all
+        select d.mart, d.group_code, d.item_code, d.program, 'den', c.code
+          from mart.dim_pk_measure d cross join lateral unnest(d.den_codes) c(code)),
+    sums as (
+        select p.mart, p.group_code, p.item_code, p.program, v.year, v.territory_code,
+               count(distinct p.code) filter (where p.role = 'plus') as n_plus,
+               count(distinct p.code) filter (where p.role = 'minus') as n_minus,
+               count(distinct p.code) filter (where p.role = 'den') as n_den,
+               coalesce(sum(v.value) filter (where p.role = 'plus'), 0) as s_plus,
+               coalesce(sum(v.value) filter (where p.role = 'minus'), 0) as s_minus,
+               sum(v.value) filter (where p.role = 'den') as s_den,
+               coalesce(bool_and(v.value is not null) filter (where p.role in ('plus', 'minus')), true) as known,
+               coalesce(bool_and(v.value is not null) filter (where p.role = 'den'), true) as known_den
+          from parts p
+          join mart.pk_panel v on v.indicator_code = p.code
+         group by 1, 2, 3, 4, 5, 6)
+    select d.mart, d.group_code, d.group_name, d.item_code, d.item_name, d.program, d.unit, d.sort_order, d.scale,
+           cardinality(d.den_codes) as den_codes, s.year, s.territory_code,
+           case when s.n_plus = cardinality(d.plus_codes) and s.n_minus = cardinality(d.minus_codes) and s.known
+                then s.s_plus - s.s_minus end as amount,
+           case when cardinality(d.den_codes) > 0 and s.n_den = cardinality(d.den_codes) and s.known_den then s.s_den end as denominator
+      from mart.dim_pk_measure d
+      join sums s using (mart, group_code, item_code, program);
+
+    delete from mart.pk_training_structure;
+    insert into mart.pk_training_structure (year, territory_code, dimension, dimension_name, program, category, category_name,
+                                            trained, share, sort_order)
+    select year, territory_code, group_code, group_name, program, item_code, item_name, amount,
+           round(amount / nullif(denominator, 0), 6), sort_order
+      from tmp_pk_measure where mart = 'structure';
+
+    delete from mart.pk_org_resources;
+    insert into mart.pk_org_resources (year, territory_code, resource_group, group_name, item_code, item_name, unit, value,
+                                       per_1000_trained, sort_order)
+    select m.year, m.territory_code, m.group_code, m.group_name, m.item_code, m.item_name, m.unit, m.amount,
+           round(1000 * m.amount / nullif(t.value, 0), 4), m.sort_order
+      from tmp_pk_measure m
+      left join mart.pk_panel t on t.year = m.year and t.territory_code = m.territory_code and t.indicator_code = 's2_1_r01_c03'
+     where m.mart = 'resource';
+
+    delete from mart.pk_model_params;
+    insert into mart.pk_model_params (year, territory_code, param_code, param_group, param_name, unit, value, sort_order)
+    select year, territory_code, item_code, group_code, item_name, unit,
+           round(case when den_codes = 0 then scale * amount else scale * amount / nullif(denominator, 0) end, 6), sort_order
+      from tmp_pk_measure where mart = 'param';
+
+    insert into meta.mart_fingerprints (mart, fingerprint, refreshed_at) values ('pk', v_fingerprint, now())
+    on conflict (mart) do update set fingerprint = excluded.fingerprint, refreshed_at = excluded.refreshed_at;
+end;
+$$;

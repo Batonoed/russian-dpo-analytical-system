@@ -1,0 +1,368 @@
+"""Своды формы № 1-ПК Минобрнауки России.
+
+Архив года обрабатывается, если его контрольная сумма новая. Значения – upsert по году, территории,
+разделу, строке и графе. Изменение структуры бланка создаёт новую версию. Для версии хранится разметка
+ячеек (поле ввода или «Х» по большинству книг) и соответствие ячеек справочнику показателей.
+
+Параметры – years, force (повторно обработать архив), reparse (разобрать сохранённые архивы без сайта),
+cells_only (только разметка ячеек и справочник показателей).
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+import time
+import zipfile
+from collections import Counter
+from io import BytesIO
+from urllib.parse import unquote, urljoin
+
+from dpo_monitor import paths
+from dpo_monitor.db.pool import connection
+from dpo_monitor.etl.base import RunContext, Source
+from dpo_monitor.etl.control_ratios import sync_rules
+from dpo_monitor.etl.form1pk import Workbook, parse_workbook, section_sort_key
+from dpo_monitor.etl.pk_catalog import sync_catalog
+from dpo_monitor.etl.territories import TerritoryIndex
+
+PAGE_URL = "https://minobrnauki.gov.ru/action/stat/added/"
+FORM_CODE = "1-PK"
+LINK_RE = re.compile(r'href="([^"]+\.(?:zip|rar|xlsx?|7z))"[^>]*>([^<]*)', re.IGNORECASE)
+
+
+def discover_archives(html: str) -> dict[int, str]:
+    """Год → ссылка на архив."""
+    found: dict[int, str] = {}
+    for href, text in LINK_RE.findall(html):
+        match = re.search(r"(20\d{2})\s*год", text) or re.search(r"(20\d{2})(?!.*20\d{2})", unquote(href))
+        if match:
+            found.setdefault(int(match.group(1)), urljoin(PAGE_URL, href))
+    return found
+
+
+def _zip_name(info: zipfile.ZipInfo) -> str:
+    if info.flag_bits & 0x800:
+        return info.filename
+    try:
+        return info.filename.encode("cp437").decode("cp866")
+    except UnicodeError:
+        return info.filename
+
+
+class Minobr1PkSource(Source):
+    code = "minobr_1pk"
+    name = "Своды формы № 1-ПК Минобрнауки России"
+    description = ("Годовые своды по РФ, федеральным округам и субъектам. Обучение по программам ДПО, "
+                   "персонал, финансы. Сторона предложения в показателе обеспеченности обучением.")
+    access_method = "file_archive"
+    data_format = "xlsx"
+    update_frequency = "Ежегодно (публикация весной за прошлый год)"
+    default_schedule = "0 6 * * 1"
+
+    def run(self, ctx: RunContext) -> None:
+        # Разметка ячеек и справочник по сохранённым архивам не зависят от сети
+        if self._backfill_cells(ctx):
+            ctx.derived_changed = True
+        if ctx.params.get("cells_only"):
+            return
+        if ctx.params.get("reparse"):
+            self._reparse(ctx)
+            return
+        page = ctx.http.get(PAGE_URL)
+        archives = discover_archives(page.text)
+        if not archives:
+            raise RuntimeError("На странице Минобрнауки не найдено ни одной ссылки на своды 1-ПК")
+        ctx.info(f"Найдены своды за годы {', '.join(map(str, sorted(archives)))}")
+
+        years = ctx.params.get("years") or [max(archives)]
+        for year in sorted(int(y) for y in years):
+            if year not in archives:
+                ctx.warning(f"Свод за {year} год на странице не найден")
+                continue
+            self._load_year(ctx, year, archives[year], force=bool(ctx.params.get("force")))
+
+    def _load_year(self, ctx: RunContext, year: int, url: str, force: bool) -> None:
+        file_name = unquote(url.rsplit("/", 1)[-1])
+        if not file_name.lower().endswith(".zip"):
+            ctx.warning(f"{year} – формат «{file_name}» пока не поддерживается (ожидается ZIP)")
+            return
+
+        started = time.monotonic()
+        response = ctx.http.get(url)
+        content = response.content
+        ctx.info(f"{year} – скачан {file_name}, {len(content) / 1_048_576:.1f} МБ за {time.monotonic() - started:.1f} с")
+        self._process_archive(ctx, year, url, file_name, content, force)
+
+    def _reparse(self, ctx: RunContext) -> None:
+        """Повторный разбор сохранённых архивов без обращения к сайту."""
+        with connection("etl") as conn:
+            stored = conn.execute(
+                """select distinct on (s.year) s.year, f.url, f.file_name, f.storage_path
+                     from core.form_submissions s join raw.files f on f.id = s.file_id
+                    order by s.year, f.fetched_at desc""").fetchall()
+        years = {int(y) for y in ctx.params.get("years") or []}
+        for row in stored:
+            if years and row["year"] not in years:
+                continue
+            path = paths.runtime_root() / row["storage_path"]
+            if not path.exists():
+                ctx.warning(f"{row['year']} – сохранённый архив {path.name} не найден, год пропущен")
+                continue
+            self._process_archive(ctx, row["year"], row["url"], row["file_name"], path.read_bytes(), force=True)
+
+    def _process_archive(self, ctx: RunContext, year: int, url: str, file_name: str, content: bytes, force: bool) -> None:
+        sha = hashlib.sha256(content).hexdigest()
+        ctx.info(f"{year} – архив {file_name}, {len(content) / 1_048_576:.1f} МБ, SHA-256 {sha[:12]}…")
+
+        with connection("etl") as conn:
+            existing = conn.execute("select id from raw.files where source_code = %s and sha256 = %s",
+                                    (self.code, sha)).fetchone()
+            already_loaded = existing and conn.execute(
+                "select 1 from core.form_submissions where file_id = %s limit 1", (existing["id"],)).fetchone()
+        if already_loaded and not force:
+            ctx.info(f"{year} – архив не изменился с прошлой загрузки, пропуск")
+            return
+
+        storage = paths.runtime_root() / "files" / self.code
+        storage.mkdir(parents=True, exist_ok=True)
+        stored = storage / f"{year}_{sha[:16]}.zip"
+        if not stored.exists():
+            stored.write_bytes(content)
+
+        started = time.monotonic()
+        workbooks = self._parse_archive(ctx, year, content)
+        if not workbooks:
+            raise RuntimeError(f"{year} – в архиве не удалось разобрать ни одной книги")
+        ctx.info(f"{year} – разбор книг занял {time.monotonic() - started:.1f} с")
+
+        started = time.monotonic()
+        with connection("etl") as conn:
+            if existing:
+                file_id = existing["id"]
+            else:
+                file_id = conn.execute(
+                    """insert into raw.files (source_code, run_id, url, file_name, period_label, sha256, size_bytes, storage_path)
+                       values (%s, %s, %s, %s, %s, %s, %s, %s) returning id""",
+                    (self.code, ctx.run_id, url, file_name, str(year), sha, len(content),
+                     str(stored.relative_to(paths.runtime_root()))),
+                ).fetchone()["id"]
+            version_id, signature = self._ensure_version(ctx, conn, year, workbooks)
+            total_rules, added_rules = sync_rules(conn, version_id)
+            ctx.info(f"{year} – контрольных соотношений в подписях бланка {total_rules}, новых правил качества {added_rules}")
+            self._sync_catalog(ctx, conn)
+            self._write_values(ctx, conn, year, file_id, version_id, signature, workbooks)
+            current = ctx.get_watermark()
+            if current is None or year > int(current):
+                ctx.set_watermark(conn, str(year))
+        ctx.info(f"{year} – запись в хранилище заняла {time.monotonic() - started:.1f} с")
+
+    def _parse_archive(self, ctx: RunContext, year: int, content: bytes) -> dict[str, Workbook]:
+        archive = zipfile.ZipFile(BytesIO(content))
+        members = [info for info in archive.infolist() if _zip_name(info).lower().endswith(".xlsx")]
+        ctx.info(f"{year} – книг в архиве {len(members)}, разбор…")
+        result: dict[str, Workbook] = {}
+        for index, info in enumerate(members, 1):
+            ctx.check_cancelled()
+            name = _zip_name(info)
+            try:
+                workbook = parse_workbook(archive.read(info))
+            except Exception as exc:  # noqa: BLE001 – повреждённая книга не останавливает остальные
+                ctx.warning(f"{name} – книга не разобрана ({type(exc).__name__}, {exc})")
+                ctx.stats.rejected += 1
+                continue
+            for warning in workbook.warnings:
+                ctx.warning(f"{name} – {warning}")
+            result[name] = workbook
+            if index % 20 == 0:
+                ctx.info(f"{year} – разобрано книг {index} из {len(members)}")
+        return result
+
+    def _ensure_version(self, ctx: RunContext, conn, year: int, workbooks: dict[str, Workbook]) -> tuple[int, str]:
+        signatures = Counter(wb.structure_signature() for wb in workbooks.values())
+        signature, count = signatures.most_common(1)[0]
+        if len(signatures) > 1:
+            ctx.warning(f"{year} – структура бланка различается между книгами ({len(signatures)} варианта), "
+                        f"основной вариант встречается в {count} книгах из {len(workbooks)}")
+        same = [wb for wb in workbooks.values() if wb.structure_signature() == signature]
+        reference = same[0]
+
+        row = conn.execute("select id, valid_from_year, valid_to_year from core.form_versions where form_code = %s and signature = %s",
+                           (FORM_CODE, signature)).fetchone()
+        if row:
+            conn.execute("update core.form_versions set valid_from_year = least(valid_from_year, %s), "
+                         "valid_to_year = greatest(valid_to_year, %s) where id = %s", (year, year, row["id"]))
+            ctx.info(f"{year} – бланк совпадает с версией №{row['id']} ({row['valid_from_year']}–{row['valid_to_year']})")
+            if not conn.execute("select 1 from core.form_cells where version_id = %s limit 1", (row["id"],)).fetchone():
+                self._write_cells(ctx, conn, row["id"], reference, same)
+            return row["id"], signature
+
+        version_id = conn.execute(
+            """insert into core.form_versions (form_code, signature, valid_from_year, valid_to_year, approved_by, created_run_id)
+               values (%s, %s, %s, %s, %s, %s) returning id""",
+            (FORM_CODE, signature, year, year, reference.approved_by, ctx.run_id),
+        ).fetchone()["id"]
+        with conn.cursor() as cur:
+            for order, code in enumerate(sorted(reference.sections, key=section_sort_key), 1):
+                s = reference.sections[code]
+                cur.execute("insert into core.form_sections (version_id, section_code, title, units, sort_order) values (%s, %s, %s, %s, %s)",
+                            (version_id, code, s.title, s.units, order))
+                cur.executemany("insert into core.form_rows (version_id, section_code, row_no, name, indent) values (%s, %s, %s, %s, %s)",
+                                [(version_id, code, r.no, r.name, r.indent) for r in s.rows.values()])
+                cur.executemany("insert into core.form_columns (version_id, section_code, col_no, caption) values (%s, %s, %s, %s)",
+                                [(version_id, code, no, caption) for no, caption in s.columns.items()])
+        ctx.info(f"{year} – создана новая версия бланка №{version_id}, разделов {len(reference.sections)}")
+        self._write_cells(ctx, conn, version_id, reference, same)
+        return version_id, signature
+
+    @staticmethod
+    def _write_cells(ctx: RunContext, conn, version_id: int, reference: Workbook, workbooks: list[Workbook]) -> None:
+        """Разметка ячеек версии. «Х» – ячейка, защищённая в большинстве книг."""
+        votes: Counter = Counter()
+        for wb in workbooks:
+            for code, section in wb.sections.items():
+                votes.update((code, row_no, col_no) for row_no, col_no in section.locked)
+        rows = []
+        for code, section in reference.sections.items():
+            for row_no in section.rows:
+                for col_no in section.columns:
+                    rows.append((version_id, code, row_no, col_no, votes[(code, row_no, col_no)] * 2 < len(workbooks)))
+        with conn.cursor() as cur:
+            cur.executemany("""insert into core.form_cells (version_id, section_code, row_no, col_no, is_input)
+                               values (%s, %s, %s, %s, %s) on conflict do nothing""", rows)
+        x_cells = sum(1 for r in rows if not r[4])
+        ctx.info(f"Реестр ячеек бланка №{version_id} – полей ввода {len(rows) - x_cells}, ячеек «Х» {x_cells} "
+                 f"(по разметке {len(workbooks)} книг)")
+
+    @staticmethod
+    def _sync_catalog(ctx: RunContext, conn) -> bool:
+        stats = sync_catalog(conn)
+        for version_id, counts in stats.items():
+            titles = {"defined": "определено показателей", "same": "совпало", "label": "перенумеровано", "leaf": "по нижнему уровню шапки",
+                      "new": "без пары в текущем бланке"}
+            ctx.info(f"Справочник показателей, версия бланка №{version_id} – " +
+                     ", ".join(f"{titles[k]} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1])))
+        return bool(stats)
+
+    def _backfill_cells(self, ctx: RunContext) -> bool:
+        """Дополняет разметку ячеек и справочник показателей по своду РФ из сохранённого архива.
+        Возвращает True, если что-то добавлено.
+        """
+        with connection("etl") as conn:
+            incomplete = conn.execute(
+                """select count(*) as n from core.form_versions v
+                    where not exists (select 1 from core.form_cells c where c.version_id = v.id)
+                       or not exists (select 1 from core.pk_indicator_cells m where m.version_id = v.id)""").fetchone()["n"]
+        if not incomplete:
+            return False
+        with connection("etl") as conn:
+            pending = conn.execute(
+                """select v.id, s.year, s.workbook_name, f.storage_path
+                     from core.form_versions v
+                     join lateral (select * from core.form_submissions s where s.version_id = v.id
+                                    order by (s.territory_code = 'RU') desc, s.year desc limit 1) s on true
+                     join raw.files f on f.id = s.file_id
+                    where not exists (select 1 from core.form_cells c where c.version_id = v.id)""").fetchall()
+        for row in pending:
+            ctx.check_cancelled()
+            path = paths.runtime_root() / row["storage_path"]
+            if not path.exists():
+                ctx.warning(f"Версия бланка №{row['id']} – архив {path.name} не найден, реестр ячеек не заполнен")
+                continue
+            archive = zipfile.ZipFile(path)
+            member = next((i for i in archive.infolist() if _zip_name(i).rsplit("/", 1)[-1] == row["workbook_name"]), None)
+            if member is None:
+                ctx.warning(f"Версия бланка №{row['id']} – в архиве нет книги {row['workbook_name']}")
+                continue
+            workbook = parse_workbook(archive.read(member))
+            with connection("etl") as conn:
+                signature = conn.execute("select signature from core.form_versions where id = %s", (row["id"],)).fetchone()["signature"]
+                if workbook.structure_signature() != signature:
+                    ctx.warning(f"Версия бланка №{row['id']} – структура книги {row['workbook_name']} не совпадает с версией")
+                    continue
+                self._write_cells(ctx, conn, row["id"], workbook, [workbook])
+        with connection("etl") as conn:
+            changed = self._sync_catalog(ctx, conn)
+            total = conn.execute("select count(*) as n from core.pk_indicators").fetchone()["n"]
+        ctx.info(f"Справочник показателей 1-ПК – показателей {total}")
+        return bool(pending) or changed
+
+    def _write_values(self, ctx: RunContext, conn, year: int, file_id: int, version_id: int, signature: str,
+                      workbooks: dict[str, Workbook]) -> None:
+        territories = TerritoryIndex(conn)
+        conn.execute("""create temp table tmp_1pk (year int, territory_code text, section_code text, row_no int,
+                        col_no int, value numeric) on commit drop""")
+        seen: dict[str, str] = {}
+        loaded = 0
+        for name, wb in sorted(workbooks.items()):
+            ctx.check_cancelled()
+            short = name.rsplit("/", 1)[-1]
+            cells = sum(len(s.cells) for s in wb.sections.values())
+            code = territories.resolve_name(wb.territory_name) or territories.resolve_name(short.removesuffix(".xlsx"))
+            problem = None
+            if code is None:
+                problem = f"территория «{wb.territory_name}» не найдена в справочнике"
+            elif wb.year is not None and wb.year != year:
+                problem = f"в титульном листе указан {wb.year} год вместо {year}"
+            elif wb.structure_signature() != signature:
+                problem = "структура бланка отличается от основной"
+            elif code in seen:
+                problem = f"территория {territories.names[code]} уже загружена из «{seen[code]}»"
+            if problem:
+                ctx.warning(f"{short} – книга отклонена, {problem}")
+                ctx.stats.received += cells
+                ctx.stats.rejected += cells
+                continue
+            seen[code] = short
+
+            rejected = [r for s in wb.sections.values() for r in s.rejected]
+            for text in rejected[:20]:
+                ctx.warning(f"{short} – значение отклонено, {text}")
+            ctx.stats.received += cells + len(rejected)
+            ctx.stats.rejected += len(rejected)
+
+            conn.execute(
+                """insert into core.form_submissions (year, territory_code, version_id, file_id, workbook_name, run_id)
+                   values (%s, %s, %s, %s, %s, %s)
+                   on conflict (year, territory_code) do update set version_id = excluded.version_id, file_id = excluded.file_id,
+                       workbook_name = excluded.workbook_name, run_id = excluded.run_id, loaded_at = now()""",
+                (year, code, version_id, file_id, short, ctx.run_id),
+            )
+            conn.execute("delete from stg.form_1pk_cells where file_id = %s and workbook_name = %s", (file_id, short))
+            with conn.cursor().copy("""copy stg.form_1pk_cells (file_id, workbook_name, territory_code, year, section_code,
+                                       row_no, col_no, value, run_id) from stdin""") as copy:
+                for section in wb.sections.values():
+                    for row_no, col_no, value in section.cells:
+                        copy.write_row((file_id, short, code, year, section.code, row_no, col_no, value, ctx.run_id))
+            with conn.cursor().copy("copy tmp_1pk (year, territory_code, section_code, row_no, col_no, value) from stdin") as copy:
+                for section in wb.sections.values():
+                    for row_no, col_no, value in section.cells:
+                        copy.write_row((year, code, section.code, row_no, col_no, value))
+            loaded += 1
+
+        counts = conn.execute(
+            """with up as (
+                   insert into core.form_1pk_values (year, territory_code, section_code, row_no, col_no, value, version_id, first_run_id, last_run_id)
+                   select year, territory_code, section_code, row_no, col_no, value, %(version)s, %(run)s, %(run)s from tmp_1pk
+                   on conflict (year, territory_code, section_code, row_no, col_no) do update
+                      set value = excluded.value, version_id = excluded.version_id, last_run_id = excluded.last_run_id
+                    where (core.form_1pk_values.value, core.form_1pk_values.version_id) is distinct from (excluded.value, excluded.version_id)
+                   returning (xmax = 0) as inserted)
+               select count(*) filter (where inserted) as inserted, count(*) filter (where not inserted) as updated from up""",
+            {"version": version_id, "run": ctx.run_id},
+        ).fetchone()
+        removed = conn.execute(
+            """delete from core.form_1pk_values v
+                where v.year = %s and v.territory_code in (select distinct territory_code from tmp_1pk)
+                  and not exists (select 1 from tmp_1pk t where t.territory_code = v.territory_code and t.section_code = v.section_code
+                                   and t.row_no = v.row_no and t.col_no = v.col_no)""",
+            (year,),
+        ).rowcount
+        total = conn.execute("select count(*) as n from tmp_1pk").fetchone()["n"]
+        ctx.stats.inserted += counts["inserted"]
+        ctx.stats.updated += counts["updated"] + removed
+        ctx.stats.unchanged += total - counts["inserted"] - counts["updated"]
+        ctx.info(f"{year} – загружено книг {loaded} из {len(workbooks)}, значений {total}, из них новых {counts['inserted']}, "
+                 f"изменённых {counts['updated']}, удалённых {removed}")
+        missing = sorted(name for code, name in territories.names.items() if code not in seen)
+        if missing:
+            ctx.info(f"{year} – в своде нет данных по территориям справочника ({', '.join(missing)})")

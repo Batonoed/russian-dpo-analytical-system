@@ -1,0 +1,418 @@
+"""Вакансии портала «Работа России» (opendata.trudvsem.ru).
+
+Сначала страницы API или файлы сборщика пишутся в сырой gzip JSONL без персональных данных,
+затем версии вакансий идут в stg, текущее состояние в core. Окно загрузки начинается за 48 ч до метки,
+так как портал публикует часть вакансий с опозданием. Полный срез отмечает закрытые вакансии.
+
+Параметры – full (полный срез), date_from и date_to (окно без сдвига метки), import_dir (файлы сборщика),
+reclassify (только пересчёт признаков).
+"""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from dpo_monitor import paths
+from dpo_monitor.db.pool import connection
+from dpo_monitor.etl.base import RunContext, Source
+from dpo_monitor.etl.territories import TerritoryIndex
+from dpo_monitor.etl.vacancy_rules import RULES_VERSION, detect_dpo, detect_training, strip_pii
+
+API_URL = "http://opendata.trudvsem.ru/api/v1/vacancies"
+PAGE_SIZE = 100
+WINDOW_LIMIT = PAGE_SIZE * 100
+FULL_START = datetime(2010, 1, 1, tzinfo=timezone.utc)
+LATE_ARRIVAL_LOOKBACK = timedelta(hours=48)
+FULL_EVERY_DAYS = 30
+BATCH = 20_000
+WORKERS = 4
+
+STG_COLUMNS = ("vacancy_id", "date_modify", "file_id", "fetched_at", "creation_date", "region_code_raw", "territory_code",
+               "job_name", "typical_position", "profession_code", "specialisation", "qualification", "requirements", "duty",
+               "education", "experience_years", "salary_min", "salary_max", "employment", "schedule", "work_places",
+               "source_type", "employer_inn", "employer_name", "employer_is_ie", "address", "vacancy_url", "requires_dpo",
+               "dpo_markers", "requires_training", "training_markers", "run_id")
+CORE_COLUMNS = [c for c in STG_COLUMNS if c not in ("file_id", "fetched_at", "region_code_raw", "requirements", "duty", "run_id")]
+
+
+def fmt(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _text(value) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _decimal(value) -> Decimal | None:
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
+def _int(value) -> int | None:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
+def _address(vacancy: dict) -> str | None:
+    """Адрес отличает повторную публикацию от вакансий одного работодателя в разных точках."""
+    addresses = (vacancy.get("addresses") or {}).get("address") or []
+    if isinstance(addresses, dict):
+        addresses = [addresses]
+    for item in addresses:
+        location = _text((item or {}).get("location"))
+        if location:
+            return location[:500]
+    return None
+
+
+def to_stg_row(vacancy: dict, territories: TerritoryIndex) -> tuple[dict | None, str | None]:
+    """Типизация записи. Возвращает строку или причину отклонения."""
+    vacancy_id = _text(vacancy.get("id"))
+    if not vacancy_id:
+        return None, "нет идентификатора вакансии"
+    try:
+        date_modify = datetime.strptime(vacancy["date_modify"], "%Y-%m-%dT%H:%M:%S%z")
+    except (KeyError, TypeError, ValueError):
+        return None, f"{vacancy_id} – некорректное время изменения {vacancy.get('date_modify')!r}"
+    try:
+        creation = date.fromisoformat(vacancy["creation-date"]) if vacancy.get("creation-date") else None
+    except ValueError:
+        creation = None
+    region_code = _text((vacancy.get("region") or {}).get("region_code"))
+    company = vacancy.get("company") or {}
+    salary_min, salary_max = _decimal(vacancy.get("salary_min")), _decimal(vacancy.get("salary_max"))
+    if salary_min is not None and salary_max is not None and salary_max < salary_min:
+        salary_min, salary_max = salary_max, salary_min
+    requirement = vacancy.get("requirement") or {}
+    markers = detect_dpo(vacancy)
+    training = detect_training(vacancy)
+    fetched = vacancy.get("_fetched_at")
+    return {
+        "vacancy_id": vacancy_id,
+        "date_modify": date_modify,
+        "fetched_at": datetime.fromisoformat(fetched.replace("Z", "+00:00")) if fetched else datetime.now(timezone.utc),
+        "creation_date": creation,
+        "region_code_raw": region_code,
+        "territory_code": territories.resolve_kladr(region_code),
+        "job_name": _text(vacancy.get("job-name")),
+        "typical_position": _text(vacancy.get("typicalPosition")),
+        "profession_code": _text(vacancy.get("code_profession")),
+        "specialisation": _text((vacancy.get("category") or {}).get("specialisation")),
+        "qualification": _text(vacancy.get("qualification")),
+        "requirements": _text(vacancy.get("requirements")),
+        "duty": _text(vacancy.get("duty")),
+        "education": _text(requirement.get("education")),
+        "experience_years": _int(requirement.get("experience")),
+        "salary_min": salary_min,
+        "salary_max": salary_max,
+        "employment": _text(vacancy.get("employment")),
+        "schedule": _text(vacancy.get("schedule")),
+        "work_places": _int(vacancy.get("work_places")),
+        "source_type": _text(vacancy.get("source")),
+        "employer_inn": _text(company.get("inn")),
+        "employer_name": _text(company.get("name")),
+        "employer_is_ie": bool(company.get("is_individual_entrepreneur")),
+        "address": _address(vacancy),
+        "vacancy_url": _text(vacancy.get("vac_url")),
+        "requires_dpo": bool(markers),
+        "dpo_markers": markers,
+        "requires_training": bool(training),
+        "training_markers": training,
+    }, None
+
+
+class TrudvsemSource(Source):
+    code = "trudvsem_vacancies"
+    name = "Вакансии «Работы России»"
+    description = ("Вакансии общероссийского портала с регионом, требованиями и датой публикации. "
+                   "Основной источник спроса на обучение. Первый запуск без метки делает полный срез (несколько часов).")
+    access_method = "api"
+    data_format = "json"
+    update_frequency = "Ежедневно. Часть вакансий портал выкладывает с опозданием больше 12 часов"
+    # Расписания нет, пока работает внешний сборщик, его файлы импортируются автоматически
+    default_schedule = None
+
+    def run(self, ctx: RunContext) -> None:
+        self._reclassify_if_needed(ctx)
+        if ctx.params.get("reclassify") and not ctx.params.get("import_dir") and not ctx.params.get("full") \
+                and not ctx.params.get("date_from"):
+            return
+        if ctx.params.get("import_dir"):
+            self._import_dir(ctx, Path(ctx.params["import_dir"]))
+            return
+        started = datetime.now(timezone.utc)
+        watermark = ctx.get_watermark()
+        last_full = self._last_full(ctx)
+        if ctx.params.get("date_from"):
+            start = datetime.fromisoformat(ctx.params["date_from"]).replace(tzinfo=timezone.utc)
+            end = datetime.fromisoformat(ctx.params["date_to"]).replace(tzinfo=timezone.utc) if ctx.params.get("date_to") else started
+            mode = "window"
+        elif ctx.params.get("full") or not watermark or not last_full or started - last_full > timedelta(days=FULL_EVERY_DAYS):
+            start, end, mode = FULL_START, started, "full"
+        else:
+            start, end, mode = datetime.fromisoformat(watermark) - LATE_ARRIVAL_LOOKBACK, started, "incremental"
+        ctx.info(f"Режим «{dict(full='полный срез', incremental='изменения', window='выборочное окно')[mode]}», "
+                 f"окно {fmt(start)} – {fmt(end)}")
+
+        storage = paths.runtime_root() / "files" / self.code
+        storage.mkdir(parents=True, exist_ok=True)
+        part = storage / f"run{ctx.run_id}_{mode}.jsonl.gz.part"
+        stats = {"records": 0, "truncated": 0, "windows": 0}
+        with gzip.GzipFile(part, "wb", mtime=0) as raw:
+            self._collect(ctx, start, end, raw, stats)
+        ctx.info(f"Получено записей {stats['records']}, окон {stats['windows']}, запросов {ctx.http.requests}")
+        if stats["truncated"]:
+            ctx.warning(f"Окон с превышением лимита API {stats['truncated']}, часть записей не получена")
+
+        path = self._finalize_file(part)
+        file_id, is_new = self._register_file(ctx, path, url=API_URL, label=f"{mode}:{fmt(start)}..{fmt(end)}")
+        complete_snapshot = mode == "full" and not stats["truncated"]
+        new_watermark = end.isoformat() if mode != "window" else None
+        self._process_file(ctx, file_id, path, snapshot_started=started if complete_snapshot else None,
+                           watermark=new_watermark, mode=mode)
+
+    def _reclassify_if_needed(self, ctx: RunContext) -> None:
+        """Пересчёт признаков загруженных вакансий при смене RULES_VERSION или по параметру reclassify."""
+        with connection("etl") as conn:
+            row = conn.execute("select version from meta.classifier_versions where code = 'vacancy_rules'").fetchone()
+            if row and row["version"] == RULES_VERSION and not ctx.params.get("reclassify"):
+                return
+            ctx.info(f"Пересчёт признаков вакансий по словарю версии {RULES_VERSION}"
+                     f"{' (была ' + row['version'] + ')' if row else ''}")
+            conn.execute("""create temp table tmp_cls (vacancy_id text, date_modify timestamptz, requires_dpo boolean,
+                            dpo_markers text[], requires_training boolean, training_markers text[]) on commit drop""")
+            total = 0
+            with conn.cursor(name="reclassify_src") as source:
+                source.itersize = BATCH
+                source.execute("""select vacancy_id, date_modify, job_name, requirements, duty, qualification
+                                    from stg.trudvsem_vacancies""")
+                while rows := source.fetchmany(BATCH):
+                    ctx.check_cancelled()
+                    with conn.cursor().copy("copy tmp_cls from stdin") as copy:
+                        for r in rows:
+                            dpo, training = detect_dpo(r), detect_training(r)
+                            copy.write_row((r["vacancy_id"], r["date_modify"], bool(dpo), dpo, bool(training), training))
+                    total += len(rows)
+                    if total % (BATCH * 25) == 0:
+                        ctx.info(f"Пересчитано версий вакансий {total}")
+            conn.execute("create index on tmp_cls (vacancy_id, date_modify)")
+            changed_stg = conn.execute(
+                """update stg.trudvsem_vacancies s
+                      set requires_dpo = t.requires_dpo, dpo_markers = t.dpo_markers,
+                          requires_training = t.requires_training, training_markers = t.training_markers
+                     from tmp_cls t
+                    where t.vacancy_id = s.vacancy_id and t.date_modify = s.date_modify
+                      and (s.dpo_markers, s.training_markers) is distinct from (t.dpo_markers, t.training_markers)""").rowcount
+            changed_core = conn.execute(
+                """update core.vacancies v
+                      set requires_dpo = s.requires_dpo, dpo_markers = s.dpo_markers,
+                          requires_training = s.requires_training, training_markers = s.training_markers
+                     from stg.trudvsem_vacancies s
+                    where s.vacancy_id = v.vacancy_id and s.date_modify = v.date_modify
+                      and (v.dpo_markers, v.training_markers) is distinct from (s.dpo_markers, s.training_markers)""").rowcount
+            conn.execute(
+                """insert into meta.classifier_versions (code, version, applied_at, records) values ('vacancy_rules', %s, now(), %s)
+                   on conflict (code) do update set version = excluded.version, applied_at = excluded.applied_at,
+                                                    records = excluded.records""", (RULES_VERSION, total))
+        ctx.info(f"Признаки пересчитаны, версий {total}, изменено версий {changed_stg}, вакансий {changed_core}")
+
+    def _last_full(self, ctx: RunContext) -> datetime | None:
+        with connection("etl") as conn:
+            row = conn.execute(
+                """select max(started_at) as t from meta.load_runs
+                    where source_code = %s and status in ('success', 'partial') and params ? 'full_snapshot'""",
+                (self.code,)).fetchone()
+        return row["t"]
+
+    def _collect(self, ctx: RunContext, start: datetime, end: datetime, raw, stats: dict) -> None:
+        total = self._total(ctx, start, end)
+        if total == 0:
+            return
+        if total > WINDOW_LIMIT and end - start > timedelta(seconds=1):
+            middle = start + (end - start) / 2
+            self._collect(ctx, start, middle, raw, stats)
+            self._collect(ctx, middle, end, raw, stats)
+            return
+        if total > WINDOW_LIMIT:
+            stats["truncated"] += 1
+        pages = min(100, -(-total // PAGE_SIZE))
+        fetched_at = fmt(datetime.now(timezone.utc))
+
+        def fetch(page: int) -> list:
+            response = ctx.http.get(API_URL, params={"limit": PAGE_SIZE, "offset": page,
+                                                     "modifiedFrom": fmt(start), "modifiedTo": fmt(end)})
+            return ((response.json().get("results") or {}).get("vacancies")) or []
+
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            for items in pool.map(fetch, range(pages)):
+                for item in items:
+                    vacancy = strip_pii(item.get("vacancy", item))
+                    vacancy["_fetched_at"] = fetched_at
+                    raw.write((json.dumps(vacancy, ensure_ascii=False) + "\n").encode("utf-8"))
+                    stats["records"] += 1
+        stats["windows"] += 1
+        if stats["windows"] % 25 == 0:
+            ctx.info(f"Окон {stats['windows']}, записей {stats['records']}, последнее окно до {fmt(end)}")
+
+    def _total(self, ctx: RunContext, start: datetime, end: datetime) -> int:
+        response = ctx.http.get(API_URL, params={"limit": 1, "offset": 0, "modifiedFrom": fmt(start), "modifiedTo": fmt(end)})
+        payload = response.json()
+        if str(payload.get("status")) == "404":
+            return 0
+        return int((payload.get("meta") or {}).get("total") or 0)
+
+    def _import_dir(self, ctx: RunContext, directory: Path) -> None:
+        if not directory.is_dir():
+            raise RuntimeError(f"Каталог {directory} не найден")
+        files = sorted(p for p in directory.rglob("*.jsonl.gz") if p.is_file())
+        ctx.info(f"Импорт файлов сборщика из {directory}, найдено {len(files)}")
+        storage = paths.runtime_root() / "files" / self.code
+        storage.mkdir(parents=True, exist_ok=True)
+        for source_file in files:
+            ctx.check_cancelled()
+            full = source_file.name.endswith("_full.jsonl.gz")
+            part = storage / f"import_{source_file.name}.part"
+            records = 0
+            first_fetched = None
+            with gzip.open(source_file, "rt", encoding="utf-8") as src, gzip.GzipFile(part, "wb", mtime=0) as dst:
+                for line in src:
+                    if not line.strip():
+                        continue
+                    vacancy = strip_pii(json.loads(line))
+                    first_fetched = first_fetched or vacancy.get("_fetched_at")
+                    dst.write((json.dumps(vacancy, ensure_ascii=False) + "\n").encode("utf-8"))
+                    records += 1
+            path = self._finalize_file(part)
+            file_id, is_new = self._register_file(ctx, path, url=f"collector:{source_file.name}", label=source_file.name)
+            if not is_new:
+                ctx.info(f"{source_file.name} – уже импортирован, пропуск")
+                continue
+            ctx.info(f"{source_file.name} – записей {records}{' (полный срез)' if full else ''}")
+            snapshot = datetime.fromisoformat(first_fetched.replace("Z", "+00:00")) if full and first_fetched else None
+            self._process_file(ctx, file_id, path, snapshot_started=snapshot, watermark=None, mode="import")
+
+    @staticmethod
+    def _finalize_file(part: Path) -> Path:
+        digest = hashlib.sha256(part.read_bytes()).hexdigest()
+        final = part.with_name(f"{digest[:16]}.jsonl.gz")
+        if final.exists():
+            part.unlink()
+        else:
+            os.replace(part, final)
+        return final
+
+    def _register_file(self, ctx: RunContext, path: Path, url: str, label: str) -> tuple[int, bool]:
+        data = path.read_bytes()
+        sha = hashlib.sha256(data).hexdigest()
+        with connection("etl") as conn:
+            row = conn.execute("select id from raw.files where source_code = %s and sha256 = %s", (self.code, sha)).fetchone()
+            if row:
+                return row["id"], False
+            file_id = conn.execute(
+                """insert into raw.files (source_code, run_id, url, file_name, period_label, sha256, size_bytes, storage_path)
+                   values (%s, %s, %s, %s, %s, %s, %s, %s) returning id""",
+                (self.code, ctx.run_id, url, path.name, label, sha, len(data), str(path.relative_to(paths.runtime_root()))),
+            ).fetchone()["id"]
+        return file_id, True
+
+    def _process_file(self, ctx: RunContext, file_id: int, path: Path, snapshot_started: datetime | None,
+                      watermark: str | None, mode: str) -> None:
+        with connection("etl") as conn:
+            territories = TerritoryIndex(conn)
+            conn.execute(f"create temp table tmp_vac (like stg.trudvsem_vacancies including defaults) on commit drop")
+            batch, rejected, unknown_regions, max_modify = [], 0, set(), None
+            with gzip.open(path, "rt", encoding="utf-8") as source:
+                for line in source:
+                    if not line.strip():
+                        continue
+                    ctx.stats.received += 1
+                    row, problem = to_stg_row(json.loads(line), territories)
+                    if problem:
+                        rejected += 1
+                        if rejected <= 20:
+                            ctx.warning(f"Запись отклонена – {problem}")
+                        continue
+                    if row["territory_code"] is None:
+                        unknown_regions.add(row["region_code_raw"])
+                    max_modify = max(max_modify, row["date_modify"]) if max_modify else row["date_modify"]
+                    batch.append(row)
+                    if len(batch) >= BATCH:
+                        ctx.check_cancelled()
+                        self._write_batch(ctx, conn, file_id, batch)
+                        batch = []
+            if batch:
+                self._write_batch(ctx, conn, file_id, batch)
+            ctx.stats.rejected += rejected
+            if unknown_regions:
+                ctx.warning(f"Коды регионов не найдены в справочнике территорий ({sorted(str(c) for c in unknown_regions)[:20]})")
+
+            closed = 0
+            if snapshot_started is not None:
+                closed = conn.execute(
+                    """update core.vacancies set closed_at = %s
+                        where closed_at is null and last_seen_at < %s and first_seen_at < %s""",
+                    (snapshot_started, snapshot_started, snapshot_started)).rowcount
+                conn.execute("update meta.load_runs set params = params || '{\"full_snapshot\": true}' where id = %s", (ctx.run_id,))
+                ctx.info(f"Полный срез отметил закрытых вакансий {closed}")
+            if watermark:
+                ctx.set_watermark(conn, watermark)
+            elif mode == "import" and max_modify:
+                current = ctx.get_watermark()
+                if current is None or max_modify > datetime.fromisoformat(current):
+                    ctx.set_watermark(conn, max_modify.isoformat())
+
+    def _write_batch(self, ctx: RunContext, conn, file_id: int, batch: list[dict]) -> None:
+        conn.execute("truncate tmp_vac")
+        with conn.cursor().copy(f"copy tmp_vac ({', '.join(STG_COLUMNS)}) from stdin") as copy:
+            for row in batch:
+                copy.write_row(tuple(file_id if c == "file_id" else ctx.run_id if c == "run_id" else row[c] for c in STG_COLUMNS))
+        conn.execute(f"""insert into stg.trudvsem_vacancies ({', '.join(STG_COLUMNS)})
+                         select {', '.join(STG_COLUMNS)} from tmp_vac on conflict (vacancy_id, date_modify) do nothing""")
+        cols = ", ".join(CORE_COLUMNS)
+        # Атрибуты заменяет только более новая версия, файлы могут идти не по порядку
+        updates = ", ".join(
+            f"{c} = case when excluded.date_modify > core.vacancies.date_modify then excluded.{c} else core.vacancies.{c} end"
+            for c in CORE_COLUMNS if c != "vacancy_id")
+        changed = conn.execute(
+            """select count(*) as n from (select vacancy_id, max(date_modify) as dm from tmp_vac group by vacancy_id) l
+                 join core.vacancies v using (vacancy_id) where l.dm > v.date_modify""").fetchone()["n"]
+        counts = conn.execute(
+            f"""with latest as (
+                    select distinct on (vacancy_id) * from tmp_vac order by vacancy_id, date_modify desc, fetched_at desc),
+                seen as (
+                    select vacancy_id, min(fetched_at) as first_seen, max(fetched_at) as last_seen from tmp_vac group by vacancy_id),
+                up as (
+                    insert into core.vacancies ({cols}, first_seen_at, last_seen_at, first_run_id, last_run_id)
+                    select {', '.join('l.' + c for c in CORE_COLUMNS)}, s.first_seen, s.last_seen, %(run)s, %(run)s
+                      from latest l join seen s using (vacancy_id)
+                    on conflict (vacancy_id) do update
+                       set {updates},
+                           first_seen_at = least(core.vacancies.first_seen_at, excluded.first_seen_at),
+                           last_seen_at = greatest(core.vacancies.last_seen_at, excluded.last_seen_at),
+                           closed_at = case when excluded.last_seen_at > coalesce(core.vacancies.closed_at, '-infinity')
+                                            then null else core.vacancies.closed_at end,
+                           last_run_id = excluded.last_run_id
+                     where excluded.date_modify > core.vacancies.date_modify
+                        or excluded.last_seen_at > core.vacancies.last_seen_at
+                    returning (xmax = 0) as inserted)
+                select count(*) filter (where inserted) as inserted from up""",
+            {"run": ctx.run_id},
+        ).fetchone()
+        ctx.stats.inserted += counts["inserted"]
+        ctx.stats.updated += changed
+        ctx.stats.unchanged += len(batch) - counts["inserted"] - changed

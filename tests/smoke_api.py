@@ -1,0 +1,96 @@
+"""API на чистой системе. python tests/smoke_api.py http://127.0.0.1:8000"""
+import sys
+
+import httpx
+
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000"
+H = {"X-Requested-With": "dpo-monitor"}
+results = []
+
+
+def check(name, condition, info=""):
+    results.append(condition)
+    print(("OK   " if condition else "FAIL ") + name + (f" — {info}" if info and not condition else ""))
+
+
+admin = httpx.Client(base_url=BASE, headers=H)
+anon = httpx.Client(base_url=BASE, headers=H)
+
+r = anon.get("/api/setup/status")
+check("статус первичной настройки", r.status_code == 200 and r.json()["needs_setup"] is True, r.text)
+check("без сессии /me → 401", anon.get("/api/auth/me").status_code == 401)
+check("слабый пароль отклонён", anon.post("/api/setup", json={"login": "admin", "password": "123"}).status_code == 422)
+
+r = admin.post("/api/setup", json={"login": "admin", "password": "Admin12345"})
+check("мастер создаёт администратора", r.status_code == 200 and r.json()["role"] == "admin", r.text)
+check("вкладки администратора", [t["id"] for t in r.json()["tabs"]] == ["users", "account", "audit", "backups", "settings"])
+check("повторная настройка запрещена", anon.post("/api/setup", json={"login": "admin2", "password": "Admin12345"}).status_code == 409)
+
+nocsrf = httpx.Client(base_url=BASE, cookies=admin.cookies)
+check("запрос без CSRF-заголовка отклонён", nocsrf.post("/api/admin/users", json={}).status_code == 403)
+
+r = admin.post("/api/admin/users", json={"login": "engineer1", "password": "Engineer123", "role": "engineer"})
+check("создание инженера", r.status_code == 201, r.text)
+eng_id = r.json().get("id")
+r = admin.post("/api/admin/users", json={"login": "analyst1", "password": "Analyst123", "role": "analyst"})
+check("создание аналитика", r.status_code == 201, r.text)
+analyst_id = r.json().get("id")
+check("дубликат логина (другой регистр) отклонён",
+      admin.post("/api/admin/users", json={"login": "ENGINEER1", "password": "Engineer123", "role": "engineer"}).status_code == 409)
+check("назначить роль admin нельзя",
+      admin.post("/api/admin/users", json={"login": "x_admin", "password": "Admin12345", "role": "admin"}).status_code == 422)
+
+users = admin.get("/api/admin/users").json()
+admin_id = next(u["id"] for u in users if u["role"] == "admin")
+check("список пользователей", len(users) == 3, str(users))
+check("удалить администратора нельзя", admin.delete(f"/api/admin/users/{admin_id}").status_code == 409)
+
+eng = httpx.Client(base_url=BASE, headers=H)
+r = eng.post("/api/auth/login", json={"login": "Engineer1", "password": "Engineer123"})
+check("вход инженера (логин без учёта регистра)", r.status_code == 200, r.text)
+check("вкладки инженера", [t["id"] for t in r.json()["tabs"]][0] == "sources")
+check("инженеру недоступно администрирование", eng.get("/api/admin/users").status_code == 403)
+
+bad = httpx.Client(base_url=BASE, headers=H)
+check("неверный пароль → 401", bad.post("/api/auth/login", json={"login": "analyst1", "password": "wrong"}).status_code == 401)
+check("несуществующий логин → 401", bad.post("/api/auth/login", json={"login": "nobody", "password": "wrong"}).status_code == 401)
+for _ in range(4):
+    bad.post("/api/auth/login", json={"login": "analyst1", "password": "wrong"})
+check("блокировка после 5 неудачных попыток",
+      bad.post("/api/auth/login", json={"login": "analyst1", "password": "Analyst123"}).status_code == 423)
+check("администратор снимает блокировку",
+      admin.patch(f"/api/admin/users/{analyst_id}", json={"is_active": True}).status_code == 200)
+check("вход после снятия блокировки",
+      bad.post("/api/auth/login", json={"login": "analyst1", "password": "Analyst123"}).status_code == 200)
+
+check("смена пароля инженера администратором",
+      admin.patch(f"/api/admin/users/{eng_id}", json={"password": "NewPass123"}).status_code == 200)
+check("сессия инженера завершена после смены пароля", eng.get("/api/auth/me").status_code == 401)
+
+check("смена роли инженера на методиста",
+      admin.patch(f"/api/admin/users/{eng_id}", json={"role": "methodist", "login": "methodist1"}).status_code == 200)
+r = eng.post("/api/auth/login", json={"login": "methodist1", "password": "NewPass123"})
+check("вход с новыми данными, вкладки методиста", r.status_code == 200 and r.json()["tabs"][0]["id"] == "quality", r.text)
+
+check("неверный текущий пароль при смене своей учётной записи",
+      admin.patch("/api/admin/account", json={"current_password": "bad", "login": "root"}).status_code == 403)
+r = admin.patch("/api/admin/account", json={"current_password": "Admin12345", "login": "chief"})
+check("администратор меняет свой логин", r.status_code == 200 and r.json()["relogin"] is False, r.text)
+check("сессия сохранена после смены логина", admin.get("/api/auth/me").json()["login"] == "chief")
+
+check("режим доступа lan сохраняется", admin.put("/api/admin/settings", json={"access_mode": "lan"}).status_code == 200)
+check("недопустимый режим отклонён", admin.put("/api/admin/settings", json={"access_mode": "internet"}).status_code == 422)
+admin.put("/api/admin/settings", json={"access_mode": "local"})
+
+check("удаление пользователя", admin.delete(f"/api/admin/users/{analyst_id}").status_code == 200)
+check("сессия удалённого пользователя недействительна", bad.get("/api/auth/me").status_code == 401)
+
+audit = admin.get("/api/admin/audit").json()
+check("журнал аудита пишется", len(audit) >= 10 and audit[0]["action"] == "user.deleted", str(audit[:2]))
+check("пароли не попадают в аудит", "NewPass123" not in str(audit) and "password_hash" not in str(audit))
+
+check("выход", admin.post("/api/auth/logout").status_code == 200 and admin.get("/api/auth/me").status_code == 401)
+check("главная страница отдаётся", anon.get("/").status_code == 200)
+
+print(f"\nИтого: {sum(results)}/{len(results)}")
+sys.exit(0 if all(results) else 1)

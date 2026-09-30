@@ -1,0 +1,193 @@
+"""Планировщик загрузок по cron из meta.sources.
+
+При запуске программы догоняет пропущенные загрузки (по одной на источник) и импортирует
+новые файлы внешнего сборщика, затем проверяет папку сборщика периодически.
+"""
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
+
+from dpo_monitor.db.pool import connection
+from dpo_monitor.etl.runner import RunAlreadyActive, Runner
+from dpo_monitor.settings import get_settings
+
+log = logging.getLogger("dpo_monitor.etl")
+
+COLLECTOR_SOURCE = "trudvsem_vacancies"
+COLLECTOR_JOB = "collector_check"
+
+
+def parse_cron(expression: str) -> CronTrigger:
+    """Проверяет cron из пяти полей, при ошибке – ValueError."""
+    if len(expression.split()) != 5:
+        raise ValueError("Расписание задаётся 5 полями (минута, час, день, месяц, день недели)")
+    return CronTrigger.from_crontab(expression)
+
+
+def missed_run(expression: str, last_attempt: datetime | None, now: datetime) -> datetime | None:
+    """Наступило ли время по расписанию после последней попытки. Источник без загрузок не догоняется."""
+    if last_attempt is None:
+        return None
+    trigger = parse_cron(expression)
+    due = trigger.get_next_fire_time(None, last_attempt.astimezone(trigger.timezone))
+    return due if due is not None and due <= now else None
+
+
+def new_collector_files(directory: Path, imported_names: set[str], since: datetime | None) -> list[Path]:
+    """Готовые неимпортированные файлы сборщика. Файл считается новым, если его имени нет среди
+    импортированных и он изменён после начала последнего успешного импорта (так отсекаются дубликаты).
+    """
+    files = []
+    for path in sorted(directory.rglob("*.jsonl.gz")):
+        if not path.is_file() or path.name in imported_names:
+            continue
+        modified = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+        if since is None or modified > since:
+            files.append(path)
+    return files
+
+
+class Scheduler:
+    def __init__(self, runner: Runner) -> None:
+        self.runner = runner
+        self._scheduler = BackgroundScheduler(job_defaults={"coalesce": True, "max_instances": 1,
+                                                            "misfire_grace_time": 3600})
+
+    def start(self) -> None:
+        self._scheduler.start()
+        self.reload()
+
+    def shutdown(self) -> None:
+        if self._scheduler.running:
+            self._scheduler.shutdown(wait=False)
+
+    def reload(self) -> None:
+        self._scheduler.remove_all_jobs()
+        with connection("etl") as conn:
+            rows = conn.execute("select code, schedule_cron from meta.sources where is_enabled and schedule_cron is not null").fetchall()
+        for row in rows:
+            if row["code"] not in self.runner.sources:
+                continue
+            try:
+                trigger = parse_cron(row["schedule_cron"])
+            except ValueError as exc:
+                log.error("Неверное расписание источника %s. %s", row["code"], exc)
+                continue
+            self._scheduler.add_job(self._run, trigger, args=[row["code"]], id=row["code"])
+        collector = get_settings().collector
+        if collector.enabled:
+            self._scheduler.add_job(self.check_collector, IntervalTrigger(minutes=collector.check_interval_minutes),
+                                    id=COLLECTOR_JOB)
+        log.info("Расписание загрузок обновлено (%s)", ", ".join(r["code"] for r in rows) or "нет заданий")
+
+    def auto_check(self, code: str) -> str | None:
+        """Описание автопроверки для вкладки «ETL-конвейер»."""
+        collector = get_settings().collector
+        if code != COLLECTOR_SOURCE or not collector.enabled:
+            return None
+        try:
+            directory = self.collector_directory()
+        except Exception:  # noqa: BLE001
+            directory = None
+        if directory is None:
+            return "автоимпорт папки сборщика, но папка не задана. Выполните импорт с параметром import_dir один раз"
+        return f"автоимпорт папки сборщика при запуске и каждые {collector.check_interval_minutes} мин"
+
+    def next_run(self, code: str) -> datetime | None:
+        job = self._scheduler.get_job(code) or (self._scheduler.get_job(COLLECTOR_JOB) if code == COLLECTOR_SOURCE else None)
+        return job.next_run_time if job else None
+
+    def _run(self, code: str, reason: str = "по расписанию", params: dict | None = None) -> None:
+        try:
+            run_id = self.runner.queue(code, "schedule", role="etl", params=params)
+            log.info("Загрузка %s %s поставлена в очередь (#%s)", code, reason, run_id)
+        except RunAlreadyActive:
+            log.warning("Загрузка %s %s пропущена, предыдущая ещё выполняется", code, reason)
+
+    def check_on_startup(self) -> None:
+        """Сначала папка сборщика (импорт пересчитает признаки при смене словаря), затем пропущенные запуски."""
+        try:
+            self.check_collector()
+        except Exception:  # noqa: BLE001
+            log.exception("Проверка папки сборщика не выполнена")
+        try:
+            self.catch_up()
+        except Exception:  # noqa: BLE001
+            log.exception("Проверка пропущенных загрузок не выполнена")
+
+    def catch_up(self) -> None:
+        now = datetime.now(timezone.utc)
+        with connection("etl") as conn:
+            rows = conn.execute(
+                """select s.code, s.schedule_cron,
+                          (select max(r.queued_at) from meta.load_runs r
+                            where r.source_code = s.code and r.status <> 'cancelled') as last_attempt
+                     from meta.sources s where s.is_enabled and s.schedule_cron is not null order by s.code""").fetchall()
+        for row in rows:
+            if row["code"] not in self.runner.sources:
+                continue
+            try:
+                due = missed_run(row["schedule_cron"], row["last_attempt"], now)
+            except ValueError:
+                continue
+            if due:
+                self._run(row["code"], f"пропущена в {due:%d.%m.%Y %H:%M} (программа не работала) –")
+
+    def collector_directory(self) -> Path | None:
+        configured = get_settings().collector.directory
+        if configured:
+            return Path(configured)
+        with connection("etl") as conn:
+            row = conn.execute(
+                """select params ->> 'import_dir' as dir from meta.load_runs
+                    where source_code = %s and params ? 'import_dir' and status in ('success', 'partial')
+                    order by id desc limit 1""", (COLLECTOR_SOURCE,)).fetchone()
+        return Path(row["dir"]) if row and row["dir"] else None
+
+    def collector_status(self, limit: int = 7) -> dict | None:
+        """Последние сборы по журналу сборщика runs.jsonl."""
+        directory = self.collector_directory()
+        if directory is None:
+            return None
+        journal = directory / "runs.jsonl"
+        runs: list[dict] = []
+        if journal.is_file():
+            for line in journal.read_text(encoding="utf-8").splitlines():
+                try:
+                    runs.append(json.loads(line))
+                except ValueError:
+                    continue
+        success = [r for r in runs if r.get("status") in ("success", "partial")]
+        last = runs[-1] if runs else None
+        return {"directory": str(directory), "found": journal.is_file(), "runs": list(reversed(runs[-limit:])),
+                "last": last, "last_success_at": success[-1].get("finished_at") if success else None}
+
+    def check_collector(self) -> None:
+        """Новые файлы сборщика ставятся в очередь на импорт."""
+        if not get_settings().collector.enabled or COLLECTOR_SOURCE not in self.runner.sources:
+            return
+        directory = self.collector_directory()
+        if directory is None:
+            return
+        if not directory.is_dir():
+            log.warning("Папка сборщика вакансий %s не найдена", directory)
+            return
+        with connection("etl") as conn:
+            imported = {r["file_name"] for r in conn.execute(
+                """select substr(url, length('collector:') + 1) as file_name from raw.files
+                    where source_code = %s and url like 'collector:%%'""", (COLLECTOR_SOURCE,)).fetchall()}
+            since = conn.execute(
+                """select max(started_at) as t from meta.load_runs
+                    where source_code = %s and params ? 'import_dir' and status in ('success', 'partial')""",
+                (COLLECTOR_SOURCE,)).fetchone()["t"]
+        files = new_collector_files(directory, imported, since)
+        if files:
+            log.info("В папке сборщика новые файлы (%s)", ", ".join(p.name for p in files[:5]) + (" …" if len(files) > 5 else ""))
+            self._run(COLLECTOR_SOURCE, f"(импорт {len(files)} новых файлов сборщика)", {"import_dir": str(directory)})
