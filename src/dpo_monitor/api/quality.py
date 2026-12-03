@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from dpo_monitor.api.deps import CurrentUser, audit, require_role
+from dpo_monitor.api.etl import run_title
 from dpo_monitor.db.pool import connection
 from dpo_monitor.etl.runner import run_quality_and_marts
 
@@ -28,6 +29,11 @@ CAUSE_JOIN = """
       left join core.vacancies v on q.object_table = 'core.vacancies' and v.vacancy_id = q.record_key ->> 'vacancy_id'"""
 CAUSE = "meta.quarantine_cause(q.object_table, r.params ->> 'kind', q.record_key, coalesce(v.employer_inn, v.employer_name))"
 UNITS = {"rows_sum": "графа", "row_le": "графа", "cols_sum": "строка", "col_le": "строка"}
+# Расхождение в долях от большего из итога и суммы слагаемых (контрольные соотношения и сверки 1-ПК)
+SHARE = """abs(q.deviation) / nullif(greatest(abs((q.record_snapshot ->> 'total')::numeric),
+                                            abs((q.record_snapshot ->> 'sum_parts')::numeric),
+                                            abs((q.record_snapshot ->> 'value_aggregate')::numeric)), 0)"""
+SHARES = {"le1": f"{SHARE} <= 0.01", "le5": f"{SHARE} <= 0.05", "gt5": f"{SHARE} > 0.05"}
 
 
 class RuleUpdate(BaseModel):
@@ -49,6 +55,15 @@ class BulkDecision(BaseModel):
 class GroupDecision(BaseModel):
     rule_code: str = Field(max_length=200)
     cause: str = Field(max_length=200)
+    action: Literal["take", "return", "accept", "reject"]
+    comment: str | None = Field(default=None, max_length=2000)
+
+
+class FilterDecision(BaseModel):
+    rule: str | None = Field(default=None, max_length=200)
+    cause: str | None = Field(default=None, max_length=200)
+    year: int | None = Field(default=None, ge=2000, le=2100)
+    share: Literal["le1", "le5", "gt5"] | None = None
     action: Literal["take", "return", "accept", "reject"]
     comment: str | None = Field(default=None, max_length=2000)
 
@@ -186,7 +201,7 @@ def rule_results(code: str, limit: int = Query(30, ge=1, le=200), user: CurrentU
 def quality_runs(limit: int = Query(20, ge=1, le=200), user: CurrentUser = Depends(readers)) -> list[dict]:
     with connection(user.role) as conn:
         return conn.execute(
-            """select r.id, r.load_run_id, s.name as source_name, u.login as started_by, r.started_at, r.finished_at,
+            f"""select r.id, r.load_run_id, {run_title("l", "s")} as source_name, u.login as started_by, r.started_at, r.finished_at,
                       extract(epoch from (r.finished_at - r.started_at))::float8 as duration_sec,
                       r.rules_checked, r.rules_failed, r.new_quarantine, r.resolved_quarantine
                  from meta.quality_runs r
@@ -209,10 +224,8 @@ def start_checks(request: Request, user: CurrentUser = Depends(methodist)) -> di
     return summary
 
 
-@router.get("/quarantine")
-def list_quarantine(state: str | None = Query(None, alias="status"), rule: str | None = None, object_table: str | None = None,
-                    cause: str | None = None, limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0),
-                    user: CurrentUser = Depends(methodist)) -> dict:
+def _filters(state: str | None, rule: str | None, object_table: str | None, cause: str | None,
+             year: int | None, share: str | None) -> tuple[str, list]:
     where, args = [], []
     if state == "open":
         where.append("q.status in ('new', 'in_review')")
@@ -228,10 +241,26 @@ def list_quarantine(state: str | None = Query(None, alias="status"), rule: str |
     if cause:
         where.append(f"{CAUSE} = %s")
         args.append(cause)
-    clause = ("where " + " and ".join(where)) if where else ""
+    if year:
+        where.append("q.record_key ->> 'year' = %s")
+        args.append(str(year))
+    if share:
+        where.append(SHARES[share])
+    return ("where " + " and ".join(where)) if where else "", args
+
+
+@router.get("/quarantine")
+def list_quarantine(state: str | None = Query(None, alias="status"), rule: str | None = None, object_table: str | None = None,
+                    cause: str | None = None, year: int | None = Query(None, ge=2000, le=2100),
+                    share: Literal["le1", "le5", "gt5"] | None = None,
+                    limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0),
+                    user: CurrentUser = Depends(methodist)) -> dict:
+    clause, args = _filters(state, rule, object_table, cause, year, share)
     with connection("methodist") as conn:
+        found = conn.execute(f"select count(*) as n {CAUSE_JOIN} {clause}", args).fetchone()["n"]
         items = conn.execute(
             f"""select q.id, q.rule_code, r.name as rule_name, r.check_type, q.object_table, q.record_key, q.problem, q.deviation,
+                       round({SHARE}, 6)::float8 as deviation_share,
                        q.status, q.created_at, q.updated_at, a.login as assigned_to, d.login as decision_by, q.decision_at
                   {CAUSE_JOIN}
                   left join app.users a on a.id = q.assigned_to
@@ -246,8 +275,36 @@ def list_quarantine(state: str | None = Query(None, alias="status"), rule: str |
             """select q.rule_code as code, r.name, count(*) filter (where q.status in ('new', 'in_review')) as open, count(*) as total
                  from meta.quarantine q join meta.quality_rules r on r.code = q.rule_code
                 group by q.rule_code, r.name order by open desc, total desc""").fetchall()
-    return {"items": items[:limit], "has_more": len(items) > limit,
-            "counts": {row["status"]: row["n"] for row in counts}, "rules": rules}
+        years = [r["year"] for r in conn.execute(
+            """select distinct (record_key ->> 'year')::integer as year from meta.quarantine
+                where record_key ? 'year' and status in ('new', 'in_review') order by 1 desc""").fetchall()]
+    return {"items": items[:limit], "has_more": len(items) > limit, "found": found,
+            "counts": {row["status"]: row["n"] for row in counts}, "rules": rules, "years": years}
+
+
+@router.post("/quarantine/filter-decision")
+def decide_filter(body: FilterDecision, request: Request, user: CurrentUser = Depends(methodist)) -> dict:
+    """Одно решение по всем открытым случаям отбора (правило, причина, год, доля расхождения)."""
+    if not (body.rule or body.cause or body.year or body.share):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Задайте отбор – правило, год или долю расхождения")
+    clause, args = _filters("open", body.rule, None, body.cause, body.year, body.share)
+    try:
+        with connection("methodist") as conn:
+            _as_user(conn, user)
+            done = conn.execute(
+                f"""update meta.quarantine t
+                       set status = %s,
+                           decision_comment = case when %s in ('accepted', 'rejected') then %s else t.decision_comment end
+                     where t.id in (select q.id {CAUSE_JOIN} {clause})""",
+                (ACTIONS[body.action], ACTIONS[body.action], body.comment, *args)).rowcount
+            audit(conn, request, user, "quarantine.filter_decision", "quarantine", None,
+                  {"action": body.action, "count": done, "comment": body.comment,
+                   "filter": body.model_dump(exclude={"action", "comment"}, exclude_none=True)})
+    except psycopg.Error as exc:
+        raise _db_error(exc) from exc
+    if body.action in ("accept", "reject"):
+        _refresh_marts_quietly()
+    return {"ok": True, "updated": done}
 
 
 @router.get("/quarantine/groups")

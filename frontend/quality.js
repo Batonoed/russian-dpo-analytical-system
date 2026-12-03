@@ -152,9 +152,10 @@ export const QualityTab = {
 export const QuarantineTab = {
   components: { Badge },
   setup() {
-    const data = ref({ items: [], counts: {}, rules: [], has_more: false });
+    const data = ref({ items: [], counts: {}, rules: [], years: [], found: 0, has_more: false });
     const groups = ref([]);
-    const filter = reactive({ status: 'open', rule: '', cause: '', offset: 0 });
+    const filter = reactive({ status: 'open', rule: '', cause: '', year: '', share: '', offset: 0 });
+    const filterForm = reactive({ comment: '' });
     const selected = ref(null);
     const group = ref(null);
     const checked = ref(new Set());
@@ -171,6 +172,8 @@ export const QuarantineTab = {
         if (filter.status) q.set('status', filter.status);
         if (filter.rule) q.set('rule', filter.rule);
         if (filter.cause) q.set('cause', filter.cause);
+        if (filter.year) q.set('year', filter.year);
+        if (filter.share) q.set('share', filter.share);
         [data.value, groups.value] = await Promise.all([
           api('GET', `/api/quality/quarantine?${q}`), api('GET', '/api/quality/quarantine/groups?limit=30')]);
         checked.value = new Set();
@@ -184,6 +187,24 @@ export const QuarantineTab = {
     function showGroup(g) {
       filter.rule = g.rule_code; filter.cause = g.cause; filter.status = 'open'; filter.offset = 0;
       load();
+    }
+    function shareText(share) {
+      if (share === null || share === undefined) return '–';
+      const pct = Number(share) * 100;
+      return `${pct.toFixed(pct < 1 ? 2 : 1).replace('.', ',')} %`;
+    }
+    async function applyFilter(action) {
+      error.value = ''; notice.value = '';
+      if (action === 'reject' && !filterForm.comment) { error.value = 'Для отклонения укажите причину в комментарии'; return; }
+      if (!confirm(`Применить решение ко всем открытым случаям отбора (${data.value.found})?`)) return;
+      try {
+        const r = await api('POST', '/api/quality/quarantine/filter-decision', {
+          rule: filter.rule || null, cause: filter.cause || null, year: filter.year ? Number(filter.year) : null,
+          share: filter.share || null, action, comment: filterForm.comment || null });
+        notice.value = `Обработано случаев ${r.updated}`;
+        filterForm.comment = '';
+        await load();
+      } catch (e) { error.value = e.message; }
     }
     function causeText(g) {
       if (g.index !== null && g.index !== undefined) return `${g.unit || 'графа'} ${g.index}`;
@@ -258,7 +279,7 @@ export const QuarantineTab = {
     }
     onMounted(load);
     return { data, groups, filter, selected, group, checked, form, groupForm, error, notice, load, open, decide, toggleCheck,
-             toggleAll, bulk, isOpen, keyText, openGroup, showGroup, causeText, applyGroup, excludeIndex,
+             toggleAll, bulk, isOpen, keyText, openGroup, showGroup, causeText, applyGroup, excludeIndex, shareText, applyFilter, filterForm,
              Q_STATUS, CHECK_TYPES, formatDateTime, num, JSON, PAGE };
   },
   template: `
@@ -276,7 +297,19 @@ export const QuarantineTab = {
         <label>Правило<select v-model="filter.rule" @change="filter.cause = ''; filter.offset = 0; load()">
           <option value="">все</option><option v-for="r in data.rules" :value="r.code">{{ r.name }} ({{ r.open }}/{{ r.total }})</option>
         </select></label>
+        <label>Год<select v-model="filter.year" @change="filter.offset = 0; load()">
+          <option value="">все</option><option v-for="y in data.years" :value="y">{{ y }}</option>
+        </select></label>
+        <label>Расхождение<select v-model="filter.share" @change="filter.offset = 0; load()">
+          <option value="">любое</option><option value="le1">до 1 %</option><option value="le5">до 5 %</option><option value="gt5">больше 5 %</option>
+        </select></label>
         <button v-if="filter.cause" @click="filter.cause = ''; filter.offset = 0; load()">Показаны случаи одной причины, снять отбор</button>
+      </div>
+      <div v-if="filter.status === 'open' && (filter.rule || filter.year || filter.share) && data.found" class="card form-grid">
+        <h3>Все открытые случаи отбора, {{ data.found }}</h3>
+        <p class="hint" style="grid-column: 1 / -1">Решение применяется ко всем случаям, подходящим под выбранные правило, год и расхождение, а не только к показанной странице.</p>
+        <label style="grid-column: 1 / -1">Комментарий к решению<input v-model="filterForm.comment" placeholder="например, ошибка в опубликованном своде, исправить нельзя"></label>
+        <div class="buttons"><button class="primary" @click="applyFilter('accept')">Принять все</button><button class="danger" @click="applyFilter('reject')">Отклонить все</button></div>
       </div>
       <div v-if="groups.length" class="card">
         <h3>Причины открытых случаев</h3>
@@ -324,7 +357,7 @@ export const QuarantineTab = {
       <div class="table-wrap">
         <table>
           <thead><tr><th><input type="checkbox" @change="toggleAll" :checked="checked.size && checked.size === data.items.filter(i => isOpen(i.status)).length"></th>
-            <th>Случай</th><th>Правило</th><th>Запись</th><th>Проблема</th><th>Отклонение</th><th>Состояние</th><th>Создан</th></tr></thead>
+            <th>Случай</th><th>Правило</th><th>Запись</th><th>Проблема</th><th>Отклонение</th><th title="Доля от большего из итога и суммы слагаемых">Доля</th><th>Состояние</th><th>Создан</th></tr></thead>
           <tbody>
             <tr v-for="i in data.items" :key="i.id" class="clickable" :class="{ selected: selected && selected.id === i.id }" @click="open(i)">
               <td @click.stop><input v-if="isOpen(i.status)" type="checkbox" :checked="checked.has(i.id)" @change="toggleCheck(i.id)"></td>
@@ -333,10 +366,11 @@ export const QuarantineTab = {
               <td class="nowrap">{{ keyText(i) }}</td>
               <td class="details">{{ i.problem }}</td>
               <td>{{ num(i.deviation) }}</td>
+              <td class="nowrap">{{ shareText(i.deviation_share) }}</td>
               <td><Badge :map="Q_STATUS" :value="i.status" /><div class="hint" v-if="i.assigned_to && i.status === 'in_review'">{{ i.assigned_to }}</div></td>
               <td class="nowrap">{{ formatDateTime(i.created_at) }}</td>
             </tr>
-            <tr v-if="!data.items.length"><td colspan="8" class="muted">Случаев нет</td></tr>
+            <tr v-if="!data.items.length"><td colspan="9" class="muted">Случаев нет</td></tr>
           </tbody>
         </table>
       </div>

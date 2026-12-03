@@ -1,7 +1,8 @@
 """Планировщик загрузок по cron из meta.sources.
 
 При запуске программы догоняет пропущенные загрузки (по одной на источник) и импортирует
-новые файлы внешнего сборщика, затем проверяет папку сборщика периодически.
+новые файлы внешнего сборщика, затем проверяет папку сборщика периодически. Плановая загрузка,
+завершившаяся ошибкой, повторяется через load_retry.after_hours часов, подряд не больше load_retry.max_retries раз.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from dpo_monitor.db.pool import connection
+from dpo_monitor.etl.failures import KINDS, engineer_message, kind_of, retry_plan
 from dpo_monitor.etl.runner import RunAlreadyActive, Runner
 from dpo_monitor.settings import get_settings
 
@@ -22,6 +24,8 @@ log = logging.getLogger("dpo_monitor.etl")
 
 COLLECTOR_SOURCE = "trudvsem_vacancies"
 COLLECTOR_JOB = "collector_check"
+RETRY_JOB = "retry_failed"
+RETRY_CHECK_MINUTES = 30
 
 
 def parse_cron(expression: str) -> CronTrigger:
@@ -38,6 +42,15 @@ def missed_run(expression: str, last_attempt: datetime | None, now: datetime) ->
     trigger = parse_cron(expression)
     due = trigger.get_next_fire_time(None, last_attempt.astimezone(trigger.timezone))
     return due if due is not None and due <= now else None
+
+
+def retry_due(runs: list[dict], now: datetime, after_hours: int, max_retries: int) -> tuple[datetime, int] | None:
+    """Пора ли повторить плановую загрузку после ошибки (правила в failures.retry_plan).
+    Возвращает время повтора и его номер."""
+    plan = retry_plan(runs, after_hours, max_retries)
+    if plan and plan["mode"] == "retry" and plan["at"] <= now:
+        return plan["at"], plan["attempt"]
+    return None
 
 
 def new_collector_files(directory: Path, imported_names: set[str], since: datetime | None) -> list[Path]:
@@ -85,6 +98,8 @@ class Scheduler:
         if collector.enabled:
             self._scheduler.add_job(self.check_collector, IntervalTrigger(minutes=collector.check_interval_minutes),
                                     id=COLLECTOR_JOB)
+        if get_settings().load_retry.enabled:
+            self._scheduler.add_job(self.retry_failed, IntervalTrigger(minutes=RETRY_CHECK_MINUTES), id=RETRY_JOB)
         log.info("Расписание загрузок обновлено (%s)", ", ".join(r["code"] for r in rows) or "нет заданий")
 
     def auto_check(self, code: str) -> str | None:
@@ -121,6 +136,55 @@ class Scheduler:
             self.catch_up()
         except Exception:  # noqa: BLE001
             log.exception("Проверка пропущенных загрузок не выполнена")
+        try:
+            self.retry_failed()
+        except Exception:  # noqa: BLE001
+            log.exception("Проверка загрузок с ошибкой не выполнена")
+
+    @staticmethod
+    def _history(codes: list[str], limit: int) -> dict[str, list[dict]]:
+        with connection("etl") as conn:
+            return {code: conn.execute(
+                """select id, status, trigger_type, finished_at, error_kind, error_message from meta.load_runs
+                    where source_code = %s and status <> 'cancelled' order by queued_at desc limit %s""",
+                (code, limit)).fetchall() for code in codes}
+
+    def retry_failed(self) -> None:
+        retry = get_settings().load_retry
+        if not retry.enabled:
+            return
+        now = datetime.now(timezone.utc)
+        with connection("etl") as conn:
+            codes = [r["code"] for r in conn.execute(
+                "select code from meta.sources where is_enabled and schedule_cron is not null order by code")]
+        for code, runs in self._history(codes, retry.max_retries + 1).items():
+            if code not in self.runner.sources:
+                continue
+            due = retry_due(runs, now, retry.after_hours, retry.max_retries)
+            if due:
+                self._run(code, f"повтор после ошибки ({due[1]} из {retry.max_retries}) –")
+
+    def failure_notices(self) -> dict[str, dict]:
+        """Источники, последняя загрузка которых завершилась ошибкой: вид сбоя, план повтора и сообщение инженеру."""
+        retry = get_settings().load_retry
+        with connection("etl") as conn:
+            names = {r["code"]: r["name"] for r in conn.execute("select code, name from meta.sources where is_enabled")}
+        notices = {}
+        for code, runs in self._history(list(names), retry.max_retries + 1).items():
+            plan = retry_plan(runs, retry.after_hours, retry.max_retries)
+            if plan is None:
+                continue
+            if not retry.enabled and plan["mode"] == "retry":
+                plan = {"mode": "off"}
+            last = runs[0]
+            kind = kind_of(last)
+            notices[code] = {
+                "run_id": last["id"], "kind": kind, "title": KINDS[kind]["title"], "action": KINDS[kind]["action"],
+                "error": last["error_message"], "finished_at": last["finished_at"], "retry_mode": plan["mode"],
+                "retry_at": plan.get("at"), "retry_attempt": plan.get("attempt"), "retry_max": plan.get("max"),
+                "message": engineer_message(names[code], kind, plan, self.next_run(code)),
+            }
+        return notices
 
     def catch_up(self) -> None:
         now = datetime.now(timezone.utc)

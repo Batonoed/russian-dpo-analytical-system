@@ -5,6 +5,10 @@
 
 Ячейки «Х» в книгах защищены от ввода, поля ввода сняты с защиты. Показателя в «Х» нет, число
 в ней отклоняется. Пустое поле ввода означает ноль и в длинном формате не хранится.
+
+Своды 2014–2015 годов устроены как лист на раздел, как и с 2018 года (2015 – в формате xls). Своды 2016–2017
+годов сохранены печатной формой, по несколько разделов на листе «стр.N_M». Строка показателя там занимает
+несколько строк листа, их границы задаёт объединённая ячейка номера строки.
 """
 from __future__ import annotations
 
@@ -17,6 +21,9 @@ from decimal import Decimal, InvalidOperation
 import openpyxl
 
 SECTION_SHEET = re.compile(r"^Раздел\s+(\d+(?:\.\d+)*)\s*$")
+PRINT_SHEET = re.compile(r"^стр\.\s*\d", re.IGNORECASE)
+PRINT_HEADING = re.compile(r"^\s*(\d+(?:\.\d+)+)\.\s+\S")
+TITLE_SHEETS = ("Титульный лист", "стр.1")
 EMPTY_MARKS = {"", "-", "–", "—", "х", "Х", "x", "X"}
 
 
@@ -197,6 +204,57 @@ def parse_section(ws, code: str) -> Section | None:
             if number >= 3:
                 data.append((row_no, number, is_locked(ws.cell(row=row, column=column)), sheet.raw.get((row, column))))
 
+    _apply_cells(section, data)
+    return section
+
+
+def _title_info(wb) -> tuple[str | None, int | None, str | None]:
+    title = next((name for name in TITLE_SHEETS if name in wb.sheetnames), None)
+    if title is None:
+        return None, None, None
+    sheet = _Sheet(wb[title])
+    territory = year = approved = None
+    for (row, column), value in sorted(sheet.raw.items()):
+        if not isinstance(value, str):
+            continue
+        text = normalize_text(value)
+        if text.startswith("Наименование отчитывающейся организации") and territory is None:
+            following = [v for c, v in sheet.row_cells(row, sheet.raw) if c > column and isinstance(v, str)]
+            territory = normalize_text(following[0]) if following else None
+        elif text == "за" and year is None:
+            following = [_as_int(v) for c, v in sheet.row_cells(row, sheet.raw) if c > column]
+            year = next((v for v in following if v), None)
+        elif text.startswith("Приказ Росстата") and approved is None:
+            approved = text
+    return territory, year, approved
+
+
+def parse_workbook(content: bytes, file_name: str = "") -> Workbook:
+    if file_name.lower().endswith(".xls"):
+        wb = _xls_to_openpyxl(content)
+    else:
+        wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
+    territory, year, approved = _title_info(wb)
+    result = Workbook(territory_name=territory, year=year, approved_by=approved, sections={})
+    names = [n.strip() for n in wb.sheetnames]
+    if not any(SECTION_SHEET.match(n) for n in names) and any(PRINT_SHEET.match(n) for n in names):
+        result.sections = parse_print_workbook(wb, result.warnings)
+        return result
+    for name in wb.sheetnames:
+        match = SECTION_SHEET.match(name.strip())
+        if not match:
+            continue
+        section = parse_section(wb[name], match.group(1))
+        if section is None:
+            result.warnings.append(f"Лист «{name}» – не найдена строка нумерации граф")
+        else:
+            result.sections[section.code] = section
+    return result
+
+
+def _apply_cells(section: Section, data: list[tuple[int, int, bool, object]]) -> None:
+    """Значения раздела с правилом ячеек «Х». data – строка, графа, защищена ли ячейка, исходное значение."""
+    code = section.code
     # Если защищено всё, разметки полей ввода нет и «Х» не определяются
     has_markup = any(not locked for _, _, locked, _ in data)
     for row_no, number, locked, raw in data:
@@ -214,40 +272,154 @@ def parse_section(ws, code: str) -> Section | None:
                 section.rejected.append(f"раздел {code}, строка {row_no}, графа {number} – отрицательное значение {value}")
             else:
                 section.cells.append((row_no, number, value))
-    return section
 
 
-def _title_info(wb) -> tuple[str | None, int | None, str | None]:
-    if "Титульный лист" not in wb.sheetnames:
-        return None, None, None
-    sheet = _Sheet(wb["Титульный лист"])
-    territory = year = approved = None
-    for (row, column), value in sorted(sheet.raw.items()):
-        if not isinstance(value, str):
-            continue
-        text = normalize_text(value)
-        if text.startswith("Наименование отчитывающейся организации") and territory is None:
-            following = [v for c, v in sheet.row_cells(row, sheet.raw) if c > column and isinstance(v, str)]
-            territory = normalize_text(following[0]) if following else None
-        elif text == "за" and year is None:
-            following = [_as_int(v) for c, v in sheet.row_cells(row, sheet.raw) if c > column]
-            year = next((v for v in following if v), None)
-        elif text.startswith("Приказ Росстата") and approved is None:
-            approved = text
-    return territory, year, approved
+def _xls_to_openpyxl(content: bytes) -> openpyxl.Workbook:
+    """Книга xls в виде книги openpyxl с теми же значениями, объединениями и защитой ячеек."""
+    import xlrd
+    from openpyxl.styles import Protection
+
+    book = xlrd.open_workbook(file_contents=content, formatting_info=True)
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for sheet in book.sheets():
+        ws = wb.create_sheet(sheet.name[:31])
+        for r in range(sheet.nrows):
+            for c in range(sheet.ncols):
+                cell = sheet.cell(r, c)
+                value = cell.value
+                if cell.ctype == xlrd.XL_CELL_NUMBER and float(value).is_integer():
+                    value = int(value)
+                elif cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK, xlrd.XL_CELL_ERROR):
+                    value = None
+                target = ws.cell(row=r + 1, column=c + 1, value=value)
+                target.protection = Protection(locked=bool(book.xf_list[sheet.cell_xf_index(r, c)].protection.cell_locked))
+        for rlo, rhi, clo, chi in sheet.merged_cells:
+            if rhi - rlo > 1 or chi - clo > 1:
+                ws.merge_cells(start_row=rlo + 1, end_row=rhi, start_column=clo + 1, end_column=chi)
+    return wb
 
 
-def parse_workbook(content: bytes) -> Workbook:
-    wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
-    territory, year, approved = _title_info(wb)
-    result = Workbook(territory_name=territory, year=year, approved_by=approved, sections={})
+def _numbering(sheet: _Sheet, row: int) -> dict[int, int] | None:
+    """Нумерация граф в строке листа или None. Графы 1, 2 и далее подряд с 3-й или, у продолжения таблицы, с любой."""
+    cells = sheet.row_cells(row, sheet.raw)
+    if not cells or _as_int(cells[0][1]) != 1:  # у строки данных первой идёт наименование
+        return None
+    mapping, expected = {}, 1
+    for column, value in cells:
+        number = _as_int(value)
+        if number == expected or (expected == 3 and number is not None and number > 3):
+            mapping[number] = column
+            expected = number + 1
+        elif mapping:
+            break
+    return mapping if len(mapping) >= 3 else None
+
+
+def parse_print_workbook(wb, warnings: list[str]) -> dict[str, Section]:
+    """Разделы печатной формы. Раздел начинается заголовком «N.N. …», таблица – строкой нумерации граф,
+    повтор нумерации после разрыва страницы продолжает ту же таблицу."""
+    sections: dict[str, Section] = {}
+    part_title = ""
     for name in wb.sheetnames:
-        match = SECTION_SHEET.match(name.strip())
-        if not match:
+        if not PRINT_SHEET.match(name.strip()) or name.strip() in TITLE_SHEETS:
             continue
-        section = parse_section(wb[name], match.group(1))
-        if section is None:
-            result.warnings.append(f"Лист «{name}» – не найдена строка нумерации граф")
-        else:
-            result.sections[section.code] = section
-    return result
+        ws = wb[name]
+        sheet = _Sheet(ws)
+        spans = {(m.min_row, m.min_col): m.max_row for m in ws.merged_cells.ranges}
+        current: dict | None = None
+        consumed_until = 0
+        for row in range(1, sheet.max_row + 1):
+            texts = [v for _, v in sheet.row_cells(row, sheet.raw) if isinstance(v, str) and v.strip()]
+            first = normalize_text(texts[0]) if texts else ""
+            numbering = _numbering(sheet, row)
+            if first.startswith("Раздел") and not numbering:
+                part_title = first
+                continue
+            heading = PRINT_HEADING.match(first)
+            if heading and not numbering:
+                if current:
+                    _finish_print_section(current, sections, warnings)
+                current = {"code": heading.group(1), "title": " / ".join(t for t in (part_title, first) if t),
+                           "units": None, "header_from": row + 1, "graphs": None, "rows": {}, "data": []}
+                continue
+            if current is None:
+                continue
+            units = next((normalize_text(v) for v in texts if "ОКЕИ" in v), None)
+            if units and current["graphs"] is None:
+                current["units"] = current["units"] or units
+                current["header_from"] = row + 1
+                continue
+            if numbering:
+                if current["graphs"] is None:
+                    current["graphs"] = numbering
+                    current["columns"] = _print_captions(sheet, current["header_from"], row, numbering)
+                elif numbering == current["graphs"]:
+                    pass  # повтор нумерации после разрыва страницы
+                elif not (set(numbering) - {1, 2}) & set(current["columns"]):
+                    # «Продолжение подраздела» – те же строки, следующие графы
+                    current["graphs"] = numbering
+                    current["columns"].update(_print_captions(sheet, current.get("last_data", row - 1) + 1, row, numbering))
+                elif not current.get("closed"):
+                    warnings.append(f"Лист «{name}», раздел {current['code']} – таблица с другой нумерацией граф пропущена")
+                    current["closed"] = True
+                continue
+            graphs = current["graphs"]
+            if graphs is None or current.get("closed") or row <= consumed_until:
+                continue
+            rowno_col = graphs[2]
+            last = spans.get((row, rowno_col), row)
+            parts = [sheet.raw[(r, c)] for r in range(row, last + 1) for c in range(graphs[1], rowno_col)
+                     if isinstance(sheet.raw.get((r, c)), str) and sheet.raw[(r, c)].strip()]
+            row_no = _as_int(sheet.raw.get((row, rowno_col)))
+            consumed_until = last
+            current["last_data"] = last
+            if row_no is None:
+                # Заголовок группы без номера входит в наименование следующей строки, как в бланке 2018 года
+                current["prefix"] = current.get("prefix", []) + parts
+                continue
+            parts = current.pop("prefix", []) + parts
+            current["rows"].setdefault(row_no, Row(no=row_no, name=normalize_text(" ".join(parts)), indent=0))
+            for number, column in graphs.items():
+                if number < 3:
+                    continue
+                raw = next((sheet.raw[(r, column)] for r in range(row, last + 1) if (r, column) in sheet.raw), None)
+                current["data"].append((row_no, number, is_locked(ws.cell(row=row, column=column)), raw))
+        if current:
+            _finish_print_section(current, sections, warnings)
+            current = None
+    return sections
+
+
+def _print_captions(sheet: _Sheet, start: int, num_row: int, graphs: dict[int, int]) -> dict[int, str]:
+    columns = {}
+    for number, column in graphs.items():
+        if number < 3:
+            continue
+        parts: list[str] = []
+        for row in range(start, num_row):
+            value = sheet.filled.get((row, column))
+            if isinstance(value, str) and normalize_text(value) and (not parts or parts[-1] != normalize_text(value)):
+                parts.append(normalize_text(value))
+        columns[number] = " / ".join(parts)
+    return columns
+
+
+def _finish_print_section(current: dict, sections: dict[str, Section], warnings: list[str]) -> None:
+    if current["graphs"] is None or not current["rows"]:
+        return
+    code = current["code"]
+    if code in sections:
+        warnings.append(f"Раздел {code} встречается в книге дважды, второе вхождение пропущено")
+        return
+    section = Section(code=code, title=current["title"], units=current["units"], rows=current["rows"],
+                      columns=current["columns"])
+    data, seen = [], set()
+    for item in current["data"]:
+        if (item[0], item[1]) in seen:
+            warnings.append(f"Раздел {code}, строка {item[0]}, графа {item[1]} встречается дважды, повтор пропущен")
+            continue
+        seen.add((item[0], item[1]))
+        data.append(item)
+    _apply_cells(section, data)
+    sections[code] = section

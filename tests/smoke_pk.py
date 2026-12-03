@@ -41,10 +41,12 @@ m = met.get("/api/pk/mapping").json()
 # Текущий бланк – версия с самым поздним годом действия
 latest = max(m["versions"], key=lambda v: v["valid_to_year"]) if m["versions"] else None
 versions = {2021 if v is latest else v["valid_from_year"]: v for v in m["versions"]}
-check("у версий бланка есть разметка ячеек", latest and all(v["input_cells"] and v["x_cells"] for v in m["versions"]), str(versions))
+# Разметка «Х» есть в книгах с 2018 года, у сводов РФ 2014–2017 годов все ячейки – поля ввода
+check("у версий бланка есть разметка ячеек", latest and all(v["input_cells"] for v in m["versions"])
+      and all(v["x_cells"] for v in m["versions"] if v["valid_from_year"] >= 2018), str(versions))
 by_version = {}
 for s in m["sections"]:
-    agg = by_version.setdefault(s["version_id"], {"cells": 0, "defined": 0, "same": 0, "label": 0, "leaf": 0, "new": 0})
+    agg = by_version.setdefault(s["version_id"], {"cells": 0, "defined": 0, "same": 0, "label": 0, "leaf": 0, "expert": 0, "new": 0})
     for k in agg:
         agg[k] += s[k]
 current = versions[2021]["id"]
@@ -57,17 +59,20 @@ if 2019 in versions:  # загружен прежний бланк
     mapped = sum(by_version[previous][k] for k in ("same", "label", "leaf"))
     check("большая часть полей прежнего бланка сопоставлена", mapped / by_version[previous]["cells"] > 0.8,
           f"{mapped} из {by_version[previous]['cells']}")
-    check("число показателей = поля текущего бланка + новые поля прежнего",
-          m["indicators"] == by_version[current]["cells"] + by_version[previous]["new"], str(m["indicators"]))
+    check("число показателей = поля текущего бланка + поля прежних бланков без пары",
+          m["indicators"] == by_version[current]["cells"] + sum(v["new"] for k, v in by_version.items() if k != current),
+          str(m["indicators"]))
 else:
     print("     своды прежнего бланка (2019–2020) не загружены, сопоставление версий не проверяется")
     check("число показателей = поля текущего бланка", m["indicators"] == by_version[current]["cells"], str(m["indicators"]))
 
 ind = ana.get("/api/pk/indicators", params={"q": "s2_1_r01_c03"}).json()
 row = next((i for i in ind["items"] if i["code"] == "s2_1_r01_c03"), None)
-check("главный показатель есть за все годы", row and row["first_year"] == ind["years"][0] and row["last_year"] == ind["years"][-1]
-      and row["years"] == len(ind["years"]), str(row)[:300])
-check("ряд показателя за все годы без пропусков", row and all(str(y) in row["values"] for y in ind["years"])
+# Для бланков 2014–2015 годов главный показатель задан экспертом, ряд идёт со всех загруженных лет
+series_years = ind["years"]
+check("главный показатель есть за все годы", row and row["last_year"] == ind["years"][-1]
+      and all(str(y) in row["values"] for y in series_years), str(row)[:300])
+check("ряд показателя без пропусков", row and row["years"] == len(series_years)
       and all(v["state"] in ("reported", "blank", "corrected", "rejected") for v in row["values"].values()))
 search = ana.get("/api/pk/indicators", params={"q": "женщины", "section": "2.1", "limit": 5}).json()
 check("поиск по наименованию и разделу", search["items"] and all(i["section_code"] == "2.1" for i in search["items"])
@@ -75,13 +80,23 @@ check("поиск по наименованию и разделу", search["item
 
 ru = ana.get("/api/pk/summary").json()
 check("витрины 1-ПК заполнены", ru["ready"] and ru["params"] and ru["structure"] and ru["resources"])
-check("годы подряд, ряд начинается с 2019 года при загруженном прежнем бланке",
-      ru["years"] == list(range(ru["years"][0], ru["years"][-1] + 1)) and (2019 not in versions or ru["years"][0] == 2019), str(ru["years"]))
+check("годы подряд, при загруженном прежнем бланке в ряду есть 2019 год",
+      ru["years"] == list(range(ru["years"][0], ru["years"][-1] + 1)) and (2019 not in versions or 2019 in ru["years"]), str(ru["years"]))
 year = ru["year"]
 params = {p["param_code"]: p for p in ru["params"]}
 lam = params["lambda_total"]["value"]
 check("поток обученных совпадает с панелью", close(lam, row["values"][str(year)]["value"]), f"{lam} и {row['values'][str(year)]}")
 check("ряд параметра по всем годам", set(params["lambda_total"]["series"]) == {str(y) for y in ru["years"]})
+series = {k: params[k]["series"] for k in ("lambda_total", "lambda_pk", "lambda_pp")}
+check("ПК есть за все годы, где есть общий поток (графа «ПК / всего» старых бланков)",
+      set(series["lambda_pk"]) == set(series["lambda_total"]), str(sorted(series["lambda_pk"])))
+check("ПК + ПП = всего обученных, включая годы с экспертным соответствием",
+      all(close(series["lambda_pk"][y] + series["lambda_pp"][y], v, 1e-3) for y, v in series["lambda_total"].items()
+          if y in series["lambda_pk"] and y in series["lambda_pp"] and y < "2019"), str(series)[:300])
+if any(v["valid_from_year"] in (2014, 2015) for v in m["versions"]):
+    old = [v["id"] for v in m["versions"] if v["valid_from_year"] in (2014, 2015)]
+    check("ключевые показатели бланков 2014–2015 годов заданы экспертом",
+          all(by_version[v]["expert"] >= 30 for v in old), str({v: by_version[v] for v in old}))
 check("длительность обучения по закону Литтла",
       close(params["duration_days"]["value"], 365 * params["learners_avg"]["value"] / lam), str(params["duration_days"]))
 check("доля переподготовки = ПП / всего", close(params["share_pp"]["value"], params["lambda_pp"]["value"] / lam))
@@ -118,7 +133,8 @@ wide = ana.get("/api/pk/params.csv", params={"layout": "wide", "delimiter": "sem
 check("широкий формат для Excel – метка UTF-8, «;» и десятичная запятая", wide.text.startswith("\ufeffyear;territory_code;")
       and "," in wide.text and "." not in wide.text.split("\n", 1)[1].replace("Федеральный", ""), wide.text[:200])
 wide_rows = list(csv.reader(io.StringIO(wide.text.lstrip("\ufeff")), delimiter=";"))
-check("широкий формат – строка на год и территорию", len(wide_rows) - 1 == 2 * len(ru["years"]), str(len(wide_rows)))
+fe_years = ana.get("/api/pk/summary", params={"territory": "FD-FE"}).json()["years"]  # у округов своды с 2018 года
+check("широкий формат – строка на год и территорию", len(wide_rows) - 1 == len(ru["years"]) + len(fe_years), str(len(wide_rows)))
 dictionary = list(csv.DictReader(io.StringIO(ana.get("/api/pk/params.csv", params={"layout": "dictionary"}).text)))
 duration = next(d for d in dictionary if d["param_code"] == "duration_days")
 check("справочник параметров с формулами", duration["numerator"] == "s2_1_r32_c03" and duration["scale"] == "365"
@@ -127,6 +143,20 @@ fe = ana.get("/api/pk/summary", params={"territory": "FD-FE", "year": year}).jso
 check("Бурятия и Забайкальский край в Дальневосточном округе",
       territories["03"]["federal_district_code"] == "FD-FE" and territories["75"]["federal_district_code"] == "FD-FE")
 check("витрины по округу", fe["territory"]["code"] == "FD-FE" and fe["params"])
+
+# Отбор карантина по году и доле расхождения (только чтение)
+q = met.get("/api/quality/quarantine", params={"status": "open", "object_table": "core.form_1pk_values", "limit": 500}).json()
+if q["items"]:
+    year = q["years"][0]
+    by_year = met.get("/api/quality/quarantine", params={"status": "open", "year": year, "limit": 500}).json()
+    check("отбор карантина по году", by_year["items"] and all(i["record_key"].get("year") == year for i in by_year["items"])
+          and by_year["found"] >= len(by_year["items"]), str(by_year["found"]))
+    small = met.get("/api/quality/quarantine", params={"status": "open", "share": "le1", "limit": 500}).json()["items"]
+    check("отбор по доле расхождения", all(i["deviation_share"] is not None and i["deviation_share"] <= 0.01 for i in small))
+    check("решение по отбору без отбора запрещено",
+          met.post("/api/quality/quarantine/filter-decision", json={"action": "accept"}).status_code == 422)
+    check("аналитику решение по отбору недоступно",
+          ana.post("/api/quality/quarantine/filter-decision", json={"action": "accept", "year": year}).status_code == 403)
 
 print(f"\nИтого: {sum(results)}/{len(results)}")
 sys.exit(0 if all(results) else 1)

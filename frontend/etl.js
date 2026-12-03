@@ -20,6 +20,26 @@ export function formatDuration(sec) {
   return s < 60 ? `${s} с` : `${Math.floor(s / 60)} мин ${s % 60} с`;
 }
 
+// Объём с единицей по величине, чтобы запись помещалась в узкую колонку
+export function formatBytes(bytes) {
+  if (bytes == null || !(bytes > 0)) return '–';
+  const units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'];
+  let value = Number(bytes);
+  let i = 0;
+  while (value >= 1024 && i < units.length - 1) { value /= 1024; i += 1; }
+  const digits = i === 0 || value >= 100 ? 0 : 1;
+  return `${value.toFixed(digits).replace('.', ',')} ${units[i]}`;
+}
+
+export function formatSpeed(bps) {
+  return bps > 0 ? `${formatBytes(bps)}/с` : '–';
+}
+
+function formatTotal(run) {
+  if (!(run.bytes_total > 0)) return '–';
+  return (run.bytes_total_estimated ? '≈ ' : '') + formatBytes(run.bytes_total);
+}
+
 export function usePolling(fn, ms) {
   let timer = null;
   onMounted(() => { fn(); timer = setInterval(fn, ms); });
@@ -72,7 +92,7 @@ export const SourcesTab = {
       ],
       minobr_1pk: [
         { params: { years: [2024, 2025] }, title: 'Своды за выбранные годы',
-          text: 'Без параметра загружается только последний опубликованный год. Доступны 2019–2025 (ZIP).' },
+          text: 'Без параметра загружается только последний опубликованный год. Доступны своды с 2014 года. Проще загрузить год в блоке «Своды 1-ПК по годам» под таблицей.' },
         { params: { force: true }, title: 'Обработать архив повторно', text: 'Когда архив не менялся, но обновилась программа.' },
       ],
       cbr_key_rate: [
@@ -102,9 +122,70 @@ export const SourcesTab = {
       const body = e.cron.trim() ? { schedule_cron: e.cron } : { clear_schedule: true };
       if (await act(() => api('PATCH', `/api/etl/sources/${e.code}`, body), 'Расписание сохранено')) editing.value = null;
     }
+    // Своды 1-ПК по годам. Загрузка выбранного года и её итог, ошибки параметров приходят сразу, отсутствие свода – по итогу загрузки
+    const pk = ref(null);
+    const pkYear = ref(null);
+    const pkRun = ref(null);
+    let pkTimer = null;
+    async function loadPk() {
+      try {
+        pk.value = await api('GET', '/api/etl/sources/minobr_1pk/years');
+        if (pkYear.value === null) {
+          const missing = pkYears.value.find(y => !y.loaded && y.onSite !== false);
+          pkYear.value = (missing || pkYears.value[0])?.year ?? null;
+        }
+      } catch { pk.value = null; }
+    }
+    const pkYears = computed(() => {
+      const p = pk.value;
+      if (!p) return [];
+      const loaded = new Map(p.loaded.map(r => [r.year, r]));
+      const list = [];
+      for (let y = p.max_year; y >= p.min_year; y--) {
+        const onSite = p.site_years ? p.site_years.includes(y) : null;
+        list.push({ year: y, loaded: loaded.get(y) || null, onSite,
+                    label: `${y}${loaded.has(y) ? ' – загружен' : onSite === false ? ' – нет на сайте' : ''}` });
+      }
+      return list;
+    });
+    const pkLoadedText = computed(() => {
+      const years = (pk.value?.loaded || []).map(r => r.year);
+      return years.length ? years.join(', ') : 'нет';
+    });
+    async function loadPkYear() {
+      const year = pkYear.value;
+      clearInterval(pkTimer);
+      pkRun.value = { year, state: 'running', text: `Загрузка свода за ${year} год. Обычно она занимает 2–3 минуты.` };
+      try {
+        const { run_id } = await api('POST', '/api/etl/sources/minobr_1pk/runs', { params: { years: [year] } });
+        pkTimer = setInterval(() => watchPkRun(run_id, year), 3000);
+      } catch (e) {
+        pkRun.value = { year, state: 'error', text: e.message };
+      }
+    }
+    async function watchPkRun(runId, year) {
+      let r;
+      try { r = await api('GET', `/api/etl/runs/${runId}`); } catch { return; }
+      if (['queued', 'running'].includes(r.status)) return;
+      clearInterval(pkTimer);
+      if (r.status === 'success' || r.status === 'partial') {
+        const changed = r.records_inserted + r.records_updated;
+        pkRun.value = { year, state: 'done', text: changed
+          ? `Свод за ${year} год загружен. Новых значений ${r.records_inserted.toLocaleString('ru-RU')}, изменённых ${r.records_updated.toLocaleString('ru-RU')}. Витрины пересчитаны.`
+          : `Свод за ${year} год уже загружен, архив на сайте не менялся.` };
+      } else {
+        pkRun.value = { year, state: 'error', text: r.error_message || 'Загрузка завершилась ошибкой. Подробности на вкладке «ETL-конвейер».' };
+      }
+      loadPk();
+      load();
+    }
+    onMounted(loadPk);
+    onUnmounted(() => clearInterval(pkTimer));
+
     usePolling(load, 10000);
     return { sources, error, notice, editing, run, toggle, startEdit, saveSchedule, formatDateTime, ACCESS,
-             paramsFor, startParams, runWithParams, PARAM_HINTS, paramText };
+             paramsFor, startParams, runWithParams, PARAM_HINTS, paramText,
+             pk, pkYear, pkYears, pkRun, pkLoadedText, loadPkYear };
   },
   template: `
     <section>
@@ -115,7 +196,8 @@ export const SourcesTab = {
         <table class="sources">
           <thead><tr><th class="col-source">Источник</th><th class="col-access">Получение</th><th>Расписание</th><th>Последняя загрузка</th><th>Загружено до</th><th></th></tr></thead>
           <tbody>
-            <tr v-for="s in sources" :key="s.code" :class="{ disabled: !s.is_enabled }">
+            <template v-for="s in sources" :key="s.code">
+            <tr :class="{ disabled: !s.is_enabled, 'has-failure': s.failure }">
               <td class="col-source"><div>{{ s.name }}</div><div class="hint">{{ s.description }}</div></td>
               <td class="col-access">{{ ACCESS[s.access_method] }}, {{ s.data_format.toUpperCase() }}<div class="hint">{{ s.update_frequency }}</div></td>
               <td class="nowrap">
@@ -133,8 +215,31 @@ export const SourcesTab = {
                 <button @click="toggle(s)">{{ s.is_enabled ? 'Отключить' : 'Включить' }}</button>
               </td>
             </tr>
+            <tr v-if="s.failure" class="failure-row">
+              <td colspan="6">
+                <div class="failure-note" :class="s.failure.retry_mode === 'retry' ? 'lvl-warning' : 'lvl-error'">
+                  <div>{{ s.failure.message }}</div>
+                  <div class="hint details" v-if="s.failure.error">Запуск №{{ s.failure.run_id }}. {{ s.failure.error }}</div>
+                </div>
+              </td>
+            </tr>
+            </template>
           </tbody>
         </table>
+      </div>
+      <div v-if="pk" class="card pk-years">
+        <h3>Своды 1-ПК по годам</h3>
+        <p class="hint">Новый свод система проверяет сама раз в месяц. Свод за другой год можно загрузить здесь.
+          Доступны своды с {{ pk.min_year }} года. Своды 2014–2017 годов опубликованы только по Российской Федерации, без округов и субъектов.</p>
+        <p>Загружены своды за годы {{ pkLoadedText }}.
+          <span class="hint" v-if="pk.site_years">На сайте Минобрнауки при проверке {{ formatDateTime(pk.site_checked_at) }} найдены своды за {{ Math.min(...pk.site_years) }}–{{ Math.max(...pk.site_years) }} годы.</span></p>
+        <form class="inline-form" @submit.prevent="loadPkYear">
+          <label>Год<select v-model.number="pkYear" :disabled="pkRun && pkRun.state === 'running'">
+            <option v-for="y in pkYears" :key="y.year" :value="y.year">{{ y.label }}</option>
+          </select></label>
+          <button class="primary" :disabled="!pkYear || (pkRun && pkRun.state === 'running')">Загрузить свод</button>
+        </form>
+        <p v-if="pkRun" :class="{ error: pkRun.state === 'error', notice: pkRun.state === 'done', hint: pkRun.state === 'running' }">{{ pkRun.text }}</p>
       </div>
       <form v-if="paramsFor" class="card form-grid" @submit.prevent="runWithParams">
         <h3>Запуск «{{ paramsFor.source.name }}» с параметрами</h3>
@@ -195,7 +300,8 @@ export const PipelineTab = {
         avg: done.length ? done.reduce((a, r) => a + Number(r.duration_sec || 0), 0) / done.length : null,
       };
     });
-    return { runs, sources, filter, selected, error, load, open, cancel, summary, formatDateTime, formatDuration, TRIGGER, STATUS };
+    return { runs, sources, filter, selected, error, load, open, cancel, summary, formatDateTime, formatDuration, formatBytes,
+             formatSpeed, formatTotal, TRIGGER, STATUS };
   },
   template: `
     <section>
@@ -211,17 +317,20 @@ export const PipelineTab = {
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>№</th><th>Источник</th><th>Запуск</th><th>Статус</th><th>Начало</th><th>Длительность</th><th>Получено</th><th>Новых</th><th>Изменено</th><th>Отклонено</th></tr></thead>
+          <thead><tr><th>№</th><th>Источник</th><th>Запуск</th><th>Статус</th><th>Начало</th><th>Длительность</th><th title="Во время загрузки текущая, после – средняя за время скачивания">Скорость</th><th>Загружено</th><th title="Полный объём загрузки. «≈» – оценка по скачанной части">Объём</th><th>Получено</th><th>Новых</th><th>Изменено</th><th>Отклонено</th></tr></thead>
           <tbody>
             <tr v-for="r in runs" :key="r.id" class="clickable" :class="{ selected: selected && selected.id === r.id }" @click="open(r)">
               <td>{{ r.id }}</td><td>{{ r.source_name }}</td>
               <td class="nowrap">{{ TRIGGER[r.trigger_type] }}<div class="hint" v-if="r.requested_by">{{ r.requested_by }}</div></td>
-              <td><StatusBadge :status="r.status" /></td>
+              <td><StatusBadge :status="r.status" /><div class="hint" v-if="r.error_title">{{ r.error_title }}</div></td>
               <td class="nowrap">{{ formatDateTime(r.started_at || r.queued_at) }}</td>
               <td class="nowrap">{{ formatDuration(r.duration_sec) }}</td>
+              <td class="nowrap">{{ formatSpeed(r.speed_bps) }}</td>
+              <td class="nowrap">{{ formatBytes(r.bytes_received) }}</td>
+              <td class="nowrap">{{ formatTotal(r) }}</td>
               <td>{{ r.records_received }}</td><td>{{ r.records_inserted }}</td><td>{{ r.records_updated }}</td><td>{{ r.records_rejected }}</td>
             </tr>
-            <tr v-if="!runs.length"><td colspan="10" class="muted">Запусков пока не было. Запустите загрузку на вкладке «Источники».</td></tr>
+            <tr v-if="!runs.length"><td colspan="13" class="muted">Запусков пока не было. Запустите загрузку на вкладке «Источники».</td></tr>
           </tbody>
         </table>
       </div>
@@ -237,6 +346,8 @@ export const PipelineTab = {
           <dt>Метка до / после</dt><dd>{{ selected.watermark_before || '–' }} → {{ selected.watermark_after || '–' }}</dd>
           <dt>Без изменений</dt><dd>{{ selected.records_unchanged }}</dd>
           <dt v-if="Object.keys(selected.params).length">Параметры</dt><dd v-if="Object.keys(selected.params).length"><code>{{ JSON.stringify(selected.params) }}</code></dd>
+          <dt v-if="selected.error_title">Причина</dt><dd v-if="selected.error_title">{{ selected.error_title }}</dd>
+          <dt v-if="selected.error_action">Что делать</dt><dd v-if="selected.error_action">{{ selected.error_action }}</dd>
           <dt v-if="selected.error_message">Ошибка</dt><dd v-if="selected.error_message" class="text-danger">{{ selected.error_message }}</dd>
         </dl>
         <div class="log">

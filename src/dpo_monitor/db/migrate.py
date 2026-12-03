@@ -21,7 +21,8 @@ APP_SCRIPTS = ("01_create_tables.sql", "04_functions.sql", "05_procedures.sql", 
                "08_lineage.sql", "09_labour_market.sql", "10_forecast_models.sql", "11_vacancy_history.sql",
                "12_training_marker.sql", "13_training_coverage.sql",
                "14_demand_breakdown.sql", "15_texts.sql", "16_catch_up.sql", "17_quarantine_causes.sql",
-               "18_marker_review.sql", "19_premium_anomalies.sql", "20_pk_catalog.sql", "21_pk_measures.sql")
+               "18_marker_review.sql", "19_premium_anomalies.sql", "20_pk_catalog.sql", "21_pk_measures.sql",
+               "22_pk_schedule.sql", "23_volume_and_bridge.sql", "24_failure_kind.sql")
 REPLACEABLE_SCRIPTS = {"04_functions.sql", "05_procedures.sql", "08_lineage.sql", "10_forecast_models.sql", "15_texts.sql",
                        "21_pk_measures.sql"}
 

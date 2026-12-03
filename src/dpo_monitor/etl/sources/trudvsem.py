@@ -1,7 +1,8 @@
 """Вакансии портала «Работа России» (opendata.trudvsem.ru).
 
 Сначала страницы API или файлы сборщика пишутся в сырой gzip JSONL без персональных данных,
-затем версии вакансий идут в stg, текущее состояние в core. Окно загрузки начинается за 48 ч до метки,
+затем версии вакансий идут в stg, текущее состояние в core. Скачанные окна времени хранятся в папке pending
+до записи в базу, поэтому прерванная загрузка продолжается с недостающих окон. Окно загрузки начинается за 48 ч до метки,
 так как портал публикует часть вакансий с опозданием. Полный срез отмечает закрытые вакансии.
 
 Параметры – full (полный срез), date_from и date_to (окно без сдвига метки), import_dir (файлы сборщика),
@@ -13,14 +14,15 @@ import gzip
 import hashlib
 import json
 import os
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from dpo_monitor import paths
 from dpo_monitor.db.pool import connection
-from dpo_monitor.etl.base import RunContext, Source
+from dpo_monitor.etl.base import RunContext, Source, TransferProgress
 from dpo_monitor.etl.territories import TerritoryIndex
 from dpo_monitor.etl.vacancy_rules import RULES_VERSION, detect_dpo, detect_training, strip_pii
 
@@ -31,7 +33,10 @@ FULL_START = datetime(2010, 1, 1, tzinfo=timezone.utc)
 LATE_ARRIVAL_LOOKBACK = timedelta(hours=48)
 FULL_EVERY_DAYS = 30
 BATCH = 20_000
-WORKERS = 4
+WORKERS = 8  # портал отвечает на запрос 2–12 с, но параллельные запросы не замедляет
+PROGRESS_EVERY = 60.0  # с, запись хода скачивания в журнал
+RETRIES = 8  # портал временами обрывает соединения на минуты, паузы между попытками до 2 мин
+STAMP = "%Y%m%dT%H%M%S%f"
 
 STG_COLUMNS = ("vacancy_id", "date_modify", "file_id", "fetched_at", "creation_date", "region_code_raw", "territory_code",
                "job_name", "typical_position", "profession_code", "specialisation", "qualification", "requirements", "duty",
@@ -43,6 +48,47 @@ CORE_COLUMNS = [c for c in STG_COLUMNS if c not in ("file_id", "fetched_at", "re
 
 def fmt(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def window_name(start: datetime, end: datetime, records: int, fetched: datetime) -> str:
+    return f"w_{start:{STAMP}}_{end:{STAMP}}_{records}_{fetched:{STAMP}}.jsonl.gz"
+
+
+def parse_window_name(name: str) -> tuple[datetime, datetime, int, datetime] | None:
+    parts = name.removesuffix(".jsonl.gz").split("_")
+    if len(parts) != 5 or parts[0] != "w" or not name.endswith(".jsonl.gz"):
+        return None
+    try:
+        start, end, fetched = (datetime.strptime(v, STAMP).replace(tzinfo=timezone.utc) for v in (parts[1], parts[2], parts[4]))
+        return start, end, int(parts[3]), fetched
+    except ValueError:
+        return None
+
+
+def gaps(start: datetime, end: datetime, covered: list[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    """Части окна [start, end], не покрытые скачанными окнами."""
+    result, cursor = [], start
+    for s, e in sorted(covered):
+        if s > cursor:
+            result.append((cursor, min(s, end)))
+        cursor = max(cursor, e)
+        if cursor >= end:
+            break
+    if cursor < end:
+        result.append((cursor, end))
+    return [(s, e) for s, e in result if e > s]
+
+
+def _pages(window: tuple[datetime, datetime, int]) -> int:
+    return min(100, -(-window[2] // PAGE_SIZE))
+
+
+def human_size(size: float) -> str:
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if size < 1024 or unit == "ГБ":
+            return f"{size:.0f} {unit}" if unit == "Б" else f"{size:.1f} {unit}"
+        size /= 1024
+    return ""
 
 
 def _text(value) -> str | None:
@@ -171,20 +217,32 @@ class TrudvsemSource(Source):
 
         storage = paths.runtime_root() / "files" / self.code
         storage.mkdir(parents=True, exist_ok=True)
-        part = storage / f"run{ctx.run_id}_{mode}.jsonl.gz.part"
-        stats = {"records": 0, "truncated": 0, "windows": 0}
-        with gzip.GzipFile(part, "wb", mtime=0) as raw:
-            self._collect(ctx, start, end, raw, stats)
-        ctx.info(f"Получено записей {stats['records']}, окон {stats['windows']}, запросов {ctx.http.requests}")
+        stats = {"records": 0, "truncated": 0, "windows": 0, "fetched_from": started}
+        windows = self._collect(ctx, start, end, storage / "pending", stats)
+        ctx.progress.finish()
+        ctx.info(f"Получено записей {stats['records']}, окон {stats['windows']}, запросов {ctx.http.requests}, "
+                 f"скачано {human_size(ctx.progress.received_bytes)}")
         if stats["truncated"]:
             ctx.warning(f"Окон с превышением лимита API {stats['truncated']}, часть записей не получена")
 
+        # gzip допускает склейку, файл загрузки – окна подряд
+        part = storage / f"run{ctx.run_id}_{mode}.jsonl.gz.part"
+        with open(part, "wb") as out:
+            for window in windows:
+                out.write(window.read_bytes())
+        if not windows:
+            with gzip.GzipFile(part, "wb", mtime=0):
+                pass
         path = self._finalize_file(part)
-        file_id, is_new = self._register_file(ctx, path, url=API_URL, label=f"{mode}:{fmt(start)}..{fmt(end)}")
         complete_snapshot = mode == "full" and not stats["truncated"]
         new_watermark = end.isoformat() if mode != "window" else None
-        self._process_file(ctx, file_id, path, snapshot_started=started if complete_snapshot else None,
-                           watermark=new_watermark, mode=mode)
+        with connection("etl") as conn:
+            file_id, _ = self._register_file(conn, ctx, path, url=API_URL, label=f"{mode}:{fmt(start)}..{fmt(end)}")
+            # Окна прерванной загрузки скачаны раньше, срез считается с самого раннего из них
+            self._process_file(ctx, conn, file_id, path, snapshot_started=stats["fetched_from"] if complete_snapshot else None,
+                               watermark=new_watermark, mode=mode)
+        for window in windows:
+            window.unlink(missing_ok=True)
 
     def _reclassify_if_needed(self, ctx: RunContext) -> None:
         """Пересчёт признаков загруженных вакансий при смене RULES_VERSION или по параметру reclassify."""
@@ -239,35 +297,113 @@ class TrudvsemSource(Source):
                 (self.code,)).fetchone()
         return row["t"]
 
-    def _collect(self, ctx: RunContext, start: datetime, end: datetime, raw, stats: dict) -> None:
-        total = self._total(ctx, start, end)
-        if total == 0:
-            return
-        if total > WINDOW_LIMIT and end - start > timedelta(seconds=1):
-            middle = start + (end - start) / 2
-            self._collect(ctx, start, middle, raw, stats)
-            self._collect(ctx, middle, end, raw, stats)
-            return
-        if total > WINDOW_LIMIT:
-            stats["truncated"] += 1
-        pages = min(100, -(-total // PAGE_SIZE))
-        fetched_at = fmt(datetime.now(timezone.utc))
+    def _collect(self, ctx: RunContext, start: datetime, end: datetime, pending: Path, stats: dict) -> list[Path]:
+        """Скачивает окно [start, end] частями не больше WINDOW_LIMIT записей. Возвращает файлы частей по порядку."""
+        pending.mkdir(parents=True, exist_ok=True)
+        done: list[tuple[datetime, datetime, Path]] = []
+        for path in sorted(pending.glob("w_*.jsonl.gz")):
+            info = parse_window_name(path.name)
+            if info is None or info[0] < start or info[1] > end or any(s < info[1] and info[0] < e for s, e, _ in done):
+                path.unlink(missing_ok=True)
+                continue
+            done.append((info[0], info[1], path))
+            stats["records"] += info[2]
+            stats["fetched_from"] = min(stats["fetched_from"], info[3])
+        if done:
+            ctx.info(f"Продолжение прерванной загрузки, уже скачано окон {len(done)}, записей {stats['records']}")
 
-        def fetch(page: int) -> list:
+        ctx.http.retries = RETRIES
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            try:
+                windows = self._plan(ctx, pool, gaps(start, end, [(s, e) for s, e, _ in done]), stats)
+                self._fetch(ctx, pool, windows, pending, stats, done)
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
+        stats["windows"] = len(done)
+        return [path for _, _, path in sorted(done)]
+
+    def _plan(self, ctx: RunContext, pool: ThreadPoolExecutor, spans: list[tuple[datetime, datetime]],
+              stats: dict) -> list[tuple[datetime, datetime, int]]:
+        """Делит окна пополам, пока в окне больше WINDOW_LIMIT записей. Число записей окон запрашивается параллельно."""
+        windows, level = [], spans
+        while level:
+            totals = list(pool.map(lambda span: self._total(ctx, *span), level))
+            following = []
+            for (s, e), total in zip(level, totals):
+                if total == 0:
+                    continue
+                if total > WINDOW_LIMIT and e - s > timedelta(seconds=1):
+                    middle = s + (e - s) / 2
+                    following += [(s, middle), (middle, e)]
+                    continue
+                if total > WINDOW_LIMIT:
+                    stats["truncated"] += 1
+                windows.append((s, e, min(total, WINDOW_LIMIT)))
+            level = following
+        if windows:
+            ctx.info(f"К скачиванию окон {len(windows)}, записей {sum(w[2] for w in windows)}, "
+                     f"страниц {sum(_pages(w) for w in windows)}")
+        return sorted(windows)
+
+    def _fetch(self, ctx: RunContext, pool: ThreadPoolExecutor, windows: list[tuple[datetime, datetime, int]],
+               pending: Path, stats: dict, done: list) -> None:
+        """Страницы всех окон идут через общую очередь. Окно пишется в pending, когда скачаны все его страницы."""
+        def fetch(window: tuple[datetime, datetime, int], page: int) -> list:
             response = ctx.http.get(API_URL, params={"limit": PAGE_SIZE, "offset": page,
-                                                     "modifiedFrom": fmt(start), "modifiedTo": fmt(end)})
+                                                     "modifiedFrom": fmt(window[0]), "modifiedTo": fmt(window[1])})
             return ((response.json().get("results") or {}).get("vacancies")) or []
 
-        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-            for items in pool.map(fetch, range(pages)):
-                for item in items:
-                    vacancy = strip_pii(item.get("vacancy", item))
-                    vacancy["_fetched_at"] = fetched_at
-                    raw.write((json.dumps(vacancy, ensure_ascii=False) + "\n").encode("utf-8"))
-                    stats["records"] += 1
-        stats["windows"] += 1
-        if stats["windows"] % 25 == 0:
-            ctx.info(f"Окон {stats['windows']}, записей {stats['records']}, последнее окно до {fmt(end)}")
+        remaining = {i: _pages(w) for i, w in enumerate(windows)}
+        pages_total = sum(remaining.values())
+        tasks = iter([(i, page) for i, n in remaining.items() for page in range(n)])
+        buffers: dict[int, dict[int, list]] = {i: {} for i in remaining}
+        running: dict = {}
+        pages_done, page_records, bytes_before, logged_at = 0, 0, ctx.progress.received_bytes, time.monotonic()
+        resumed = stats["records"]
+
+        def submit() -> None:
+            task = next(tasks, None)
+            if task is not None:
+                running[pool.submit(fetch, windows[task[0]], task[1])] = task
+
+        for _ in range(WORKERS * 2):
+            submit()
+        while running:
+            # Ожидание с таймаутом, чтобы скорость обновлялась и пока ответы задерживаются
+            finished, _ = wait(running, timeout=TransferProgress.SAVE_EVERY, return_when=FIRST_COMPLETED)
+            ctx.progress.save()
+            for future in finished:
+                i, page = running.pop(future)
+                buffers[i][page] = future.result()
+                remaining[i] -= 1
+                pages_done += 1
+                page_records += len(buffers[i][page])
+                if remaining[i] == 0:
+                    done.append(self._save_window(pending, windows[i], buffers.pop(i), stats))
+                submit()
+            if pages_done:  # полный объём оценивается по средней скачанной странице
+                per_page = (ctx.progress.received_bytes - bytes_before) / pages_done
+                ctx.progress.estimate_total(int(ctx.progress.received_bytes + per_page * (pages_total - pages_done)))
+            if time.monotonic() - logged_at >= PROGRESS_EVERY:
+                logged_at = time.monotonic()
+                speed = ctx.progress.current_speed()
+                ctx.info(f"Скачано страниц {pages_done} из {pages_total}, записей {resumed + page_records}, "
+                         f"{human_size(ctx.progress.received_bytes)}" + (f", {human_size(speed)}/с" if speed else ""))
+
+    @staticmethod
+    def _save_window(pending: Path, window: tuple[datetime, datetime, int], pages: dict[int, list],
+                     stats: dict) -> tuple[datetime, datetime, Path]:
+        fetched = datetime.now(timezone.utc)
+        records = [strip_pii(item.get("vacancy", item)) for page in sorted(pages) for item in pages[page]]
+        path = pending / window_name(window[0], window[1], len(records), fetched)
+        part = path.with_name(path.name + ".part")
+        with gzip.GzipFile(part, "wb", mtime=0) as raw:
+            for vacancy in records:
+                vacancy["_fetched_at"] = fmt(fetched)
+                raw.write((json.dumps(vacancy, ensure_ascii=False) + "\n").encode("utf-8"))
+        os.replace(part, path)
+        stats["records"] += len(records)
+        return window[0], window[1], path
 
     def _total(self, ctx: RunContext, start: datetime, end: datetime) -> int:
         response = ctx.http.get(API_URL, params={"limit": 1, "offset": 0, "modifiedFrom": fmt(start), "modifiedTo": fmt(end)})
@@ -283,28 +419,52 @@ class TrudvsemSource(Source):
         ctx.info(f"Импорт файлов сборщика из {directory}, найдено {len(files)}")
         storage = paths.runtime_root() / "files" / self.code
         storage.mkdir(parents=True, exist_ok=True)
+        # Файл отмечается импортированным только вместе с записью, поэтому импортированные пропускаются по имени,
+        # не перечитывая их
+        with connection("etl") as conn:
+            imported = {r["url"] for r in conn.execute(
+                "select url from raw.files where source_code = %s and url like 'collector:%%'", (self.code,))}
+        for source_file in files:
+            if f"collector:{source_file.name}" in imported:
+                ctx.info(f"{source_file.name} – уже импортирован, пропуск")
+        files = [f for f in files if f"collector:{f.name}" not in imported]
+        if files:
+            ctx.progress.begin_files(sum(f.stat().st_size for f in files))
         for source_file in files:
             ctx.check_cancelled()
             full = source_file.name.endswith("_full.jsonl.gz")
             part = storage / f"import_{source_file.name}.part"
             records = 0
             first_fetched = None
-            with gzip.open(source_file, "rt", encoding="utf-8") as src, gzip.GzipFile(part, "wb", mtime=0) as dst:
-                for line in src:
-                    if not line.strip():
-                        continue
-                    vacancy = strip_pii(json.loads(line))
-                    first_fetched = first_fetched or vacancy.get("_fetched_at")
-                    dst.write((json.dumps(vacancy, ensure_ascii=False) + "\n").encode("utf-8"))
-                    records += 1
+            read = 0
+            ctx.progress.started()
+            try:
+                with gzip.open(source_file, "rt", encoding="utf-8") as src, gzip.GzipFile(part, "wb", mtime=0) as dst:
+                    packed = src.buffer.fileobj  # позиция в сжатом файле – прочитанный объём
+                    for line in src:
+                        if not line.strip():
+                            continue
+                        vacancy = strip_pii(json.loads(line))
+                        first_fetched = first_fetched or vacancy.get("_fetched_at")
+                        dst.write((json.dumps(vacancy, ensure_ascii=False) + "\n").encode("utf-8"))
+                        records += 1
+                        if records % 2000 == 0:
+                            ctx.progress.local(packed.tell() - read)
+                            read = packed.tell()
+                ctx.progress.local(source_file.stat().st_size - read)
+            finally:
+                ctx.progress.finished()
             path = self._finalize_file(part)
-            file_id, is_new = self._register_file(ctx, path, url=f"collector:{source_file.name}", label=source_file.name)
-            if not is_new:
-                ctx.info(f"{source_file.name} – уже импортирован, пропуск")
-                continue
-            ctx.info(f"{source_file.name} – записей {records}{' (полный срез)' if full else ''}")
-            snapshot = datetime.fromisoformat(first_fetched.replace("Z", "+00:00")) if full and first_fetched else None
-            self._process_file(ctx, file_id, path, snapshot_started=snapshot, watermark=None, mode="import")
+            # Файл отмечается импортированным в транзакции записи, после сбоя записи он импортируется заново
+            with connection("etl") as conn:
+                file_id, is_new = self._register_file(conn, ctx, path, url=f"collector:{source_file.name}",
+                                                      label=source_file.name)
+                if not is_new:
+                    ctx.info(f"{source_file.name} – уже импортирован, пропуск")
+                    continue
+                ctx.info(f"{source_file.name} – записей {records}{' (полный срез)' if full else ''}")
+                snapshot = datetime.fromisoformat(first_fetched.replace("Z", "+00:00")) if full and first_fetched else None
+                self._process_file(ctx, conn, file_id, path, snapshot_started=snapshot, watermark=None, mode="import")
 
     @staticmethod
     def _finalize_file(part: Path) -> Path:
@@ -316,65 +476,64 @@ class TrudvsemSource(Source):
             os.replace(part, final)
         return final
 
-    def _register_file(self, ctx: RunContext, path: Path, url: str, label: str) -> tuple[int, bool]:
+    def _register_file(self, conn, ctx: RunContext, path: Path, url: str, label: str) -> tuple[int, bool]:
         data = path.read_bytes()
         sha = hashlib.sha256(data).hexdigest()
-        with connection("etl") as conn:
-            row = conn.execute("select id from raw.files where source_code = %s and sha256 = %s", (self.code, sha)).fetchone()
-            if row:
-                return row["id"], False
-            file_id = conn.execute(
-                """insert into raw.files (source_code, run_id, url, file_name, period_label, sha256, size_bytes, storage_path)
-                   values (%s, %s, %s, %s, %s, %s, %s, %s) returning id""",
-                (self.code, ctx.run_id, url, path.name, label, sha, len(data), str(path.relative_to(paths.runtime_root()))),
-            ).fetchone()["id"]
+        row = conn.execute("select id from raw.files where source_code = %s and sha256 = %s", (self.code, sha)).fetchone()
+        if row:
+            return row["id"], False
+        file_id = conn.execute(
+            """insert into raw.files (source_code, run_id, url, file_name, period_label, sha256, size_bytes, storage_path)
+               values (%s, %s, %s, %s, %s, %s, %s, %s) returning id""",
+            (self.code, ctx.run_id, url, path.name, label, sha, len(data), str(path.relative_to(paths.runtime_root()))),
+        ).fetchone()["id"]
         return file_id, True
 
-    def _process_file(self, ctx: RunContext, file_id: int, path: Path, snapshot_started: datetime | None,
+    def _process_file(self, ctx: RunContext, conn, file_id: int, path: Path, snapshot_started: datetime | None,
                       watermark: str | None, mode: str) -> None:
-        with connection("etl") as conn:
-            territories = TerritoryIndex(conn)
-            conn.execute(f"create temp table tmp_vac (like stg.trudvsem_vacancies including defaults) on commit drop")
-            batch, rejected, unknown_regions, max_modify = [], 0, set(), None
-            with gzip.open(path, "rt", encoding="utf-8") as source:
-                for line in source:
-                    if not line.strip():
-                        continue
-                    ctx.stats.received += 1
-                    row, problem = to_stg_row(json.loads(line), territories)
-                    if problem:
-                        rejected += 1
-                        if rejected <= 20:
-                            ctx.warning(f"Запись отклонена – {problem}")
-                        continue
-                    if row["territory_code"] is None:
-                        unknown_regions.add(row["region_code_raw"])
-                    max_modify = max(max_modify, row["date_modify"]) if max_modify else row["date_modify"]
-                    batch.append(row)
-                    if len(batch) >= BATCH:
-                        ctx.check_cancelled()
-                        self._write_batch(ctx, conn, file_id, batch)
-                        batch = []
-            if batch:
-                self._write_batch(ctx, conn, file_id, batch)
-            ctx.stats.rejected += rejected
-            if unknown_regions:
-                ctx.warning(f"Коды регионов не найдены в справочнике территорий ({sorted(str(c) for c in unknown_regions)[:20]})")
+        """Запись файла в stg и core в транзакции conn."""
+        territories = TerritoryIndex(conn)
+        conn.execute(f"create temp table tmp_vac (like stg.trudvsem_vacancies including defaults) on commit drop")
+        batch, rejected, unknown_regions, max_modify = [], 0, set(), None
+        with gzip.open(path, "rt", encoding="utf-8") as source:
+            for line in source:
+                if not line.strip():
+                    continue
+                ctx.stats.received += 1
+                row, problem = to_stg_row(json.loads(line), territories)
+                if problem:
+                    rejected += 1
+                    if rejected <= 20:
+                        ctx.warning(f"Запись отклонена – {problem}")
+                    continue
+                if row["territory_code"] is None:
+                    unknown_regions.add(row["region_code_raw"])
+                max_modify = max(max_modify, row["date_modify"]) if max_modify else row["date_modify"]
+                batch.append(row)
+                if len(batch) >= BATCH:
+                    ctx.check_cancelled()
+                    self._write_batch(ctx, conn, file_id, batch)
+                    batch = []
+        if batch:
+            self._write_batch(ctx, conn, file_id, batch)
+        ctx.stats.rejected += rejected
+        if unknown_regions:
+            ctx.warning(f"Коды регионов не найдены в справочнике территорий ({sorted(str(c) for c in unknown_regions)[:20]})")
 
-            closed = 0
-            if snapshot_started is not None:
-                closed = conn.execute(
-                    """update core.vacancies set closed_at = %s
-                        where closed_at is null and last_seen_at < %s and first_seen_at < %s""",
-                    (snapshot_started, snapshot_started, snapshot_started)).rowcount
-                conn.execute("update meta.load_runs set params = params || '{\"full_snapshot\": true}' where id = %s", (ctx.run_id,))
-                ctx.info(f"Полный срез отметил закрытых вакансий {closed}")
-            if watermark:
-                ctx.set_watermark(conn, watermark)
-            elif mode == "import" and max_modify:
-                current = ctx.get_watermark()
-                if current is None or max_modify > datetime.fromisoformat(current):
-                    ctx.set_watermark(conn, max_modify.isoformat())
+        closed = 0
+        if snapshot_started is not None:
+            closed = conn.execute(
+                """update core.vacancies set closed_at = %s
+                    where closed_at is null and last_seen_at < %s and first_seen_at < %s""",
+                (snapshot_started, snapshot_started, snapshot_started)).rowcount
+            conn.execute("update meta.load_runs set params = params || '{\"full_snapshot\": true}' where id = %s", (ctx.run_id,))
+            ctx.info(f"Полный срез отметил закрытых вакансий {closed}")
+        if watermark:
+            ctx.set_watermark(conn, watermark)
+        elif mode == "import" and max_modify:
+            current = ctx.get_watermark()
+            if current is None or max_modify > datetime.fromisoformat(current):
+                ctx.set_watermark(conn, max_modify.isoformat())
 
     def _write_batch(self, ctx: RunContext, conn, file_id: int, batch: list[dict]) -> None:
         conn.execute("truncate tmp_vac")

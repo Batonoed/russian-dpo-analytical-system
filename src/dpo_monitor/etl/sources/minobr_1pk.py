@@ -6,27 +6,41 @@
 
 Параметры – years, force (повторно обработать архив), reparse (разобрать сохранённые архивы без сайта),
 cells_only (только разметка ячеек и справочник показателей).
+
+Своды с 2018 года – архивы книг по РФ, округам и субъектам (zip, за 2018 год rar). Своды 2014–2017 годов
+опубликованы одной книгой по РФ (xlsx, за 2015 год xls). Архив rar распаковывается встроенной в Windows
+утилитой tar.
 """
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 import zipfile
 from collections import Counter
+from datetime import date
 from io import BytesIO
+from pathlib import Path
 from urllib.parse import unquote, urljoin
 
 from dpo_monitor import paths
 from dpo_monitor.db.pool import connection
-from dpo_monitor.etl.base import RunContext, Source
+from dpo_monitor.etl.base import RunContext, RunParamsError, Source
 from dpo_monitor.etl.control_ratios import sync_rules
 from dpo_monitor.etl.form1pk import Workbook, parse_workbook, section_sort_key
-from dpo_monitor.etl.pk_catalog import sync_catalog
+from dpo_monitor.etl.http import SourceUnavailable, not_a_file, problem_kind
+from dpo_monitor.etl.pk_catalog import catalog_outdated, needs_rebuild, reset_catalog, sync_catalog
 from dpo_monitor.etl.territories import TerritoryIndex
 
 PAGE_URL = "https://minobrnauki.gov.ru/action/stat/added/"
 FORM_CODE = "1-PK"
+MIN_YEAR = 2014
+FILE_TYPES = (".zip", ".rar", ".xlsx", ".xls")
+PARAMS = {"years", "force", "reparse", "cells_only"}
 LINK_RE = re.compile(r'href="([^"]+\.(?:zip|rar|xlsx?|7z))"[^>]*>([^<]*)', re.IGNORECASE)
 
 
@@ -38,6 +52,36 @@ def discover_archives(html: str) -> dict[int, str]:
         if match:
             found.setdefault(int(match.group(1)), urljoin(PAGE_URL, href))
     return found
+
+
+def workbook_files(file_name: str, content: bytes) -> list[tuple[str, bytes]]:
+    """Книги Excel из скачанного файла. Имена с путём внутри архива, разделитель «/»."""
+    suffix = Path(file_name).suffix.lower()
+    if suffix in (".xlsx", ".xls"):
+        return [(file_name, content)]
+    if suffix == ".rar":
+        return _rar_books(content)
+    archive = zipfile.ZipFile(BytesIO(content))
+    return [(_zip_name(info), archive.read(info)) for info in archive.infolist()
+            if _zip_name(info).lower().endswith((".xlsx", ".xls"))]
+
+
+def _rar_books(content: bytes) -> list[tuple[str, bytes]]:
+    # Встроенный в Windows tar (libarchive) читает rar. Tar из других пакетов в PATH, например из Git, rar не умеет
+    system_tar = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "tar.exe"
+    tar = str(system_tar) if system_tar.exists() else shutil.which("tar")
+    if tar is None:
+        raise RunParamsError("Для распаковки архива rar нужна утилита tar (в Windows 10 и 11 она встроенная)")
+    with tempfile.TemporaryDirectory(prefix="dpo_rar_") as tmp:
+        archive = Path(tmp) / "svod.rar"
+        archive.write_bytes(content)
+        out = Path(tmp) / "books"
+        out.mkdir()
+        result = subprocess.run([tar, "-xf", str(archive), "-C", str(out)], capture_output=True, timeout=600)
+        if result.returncode != 0:
+            raise RuntimeError(f"Архив rar не распакован, {result.stderr.decode(errors='replace')[:300]}")
+        return sorted((p.relative_to(out).as_posix(), p.read_bytes()) for p in out.rglob("*")
+                      if p.is_file() and p.suffix.lower() in (".xlsx", ".xls"))
 
 
 def _zip_name(info: zipfile.ZipInfo) -> str:
@@ -56,10 +100,31 @@ class Minobr1PkSource(Source):
                    "персонал, финансы. Сторона предложения в показателе обеспеченности обучением.")
     access_method = "file_archive"
     data_format = "xlsx"
-    update_frequency = "Ежегодно (публикация весной за прошлый год)"
-    default_schedule = "0 6 * * 1"
+    update_frequency = "Ежегодно (публикация весной за прошлый год), проверка раз в месяц"
+    default_schedule = "0 6 1 * *"
+
+    def validate_params(self, params: dict) -> None:
+        unknown = sorted(set(params) - PARAMS)
+        if unknown:
+            raise RunParamsError(f"Неизвестный параметр «{unknown[0]}». Допустимы years, force, reparse, cells_only")
+        for flag in ("force", "reparse", "cells_only"):
+            if flag in params and not isinstance(params[flag], bool):
+                raise RunParamsError(f"Параметр {flag} принимает значение true или false")
+        if "years" in params:
+            years = params["years"]
+            if not isinstance(years, list) or not years or not all(isinstance(y, int) and not isinstance(y, bool) for y in years):
+                raise RunParamsError("Параметр years – непустой список годов, например [2024, 2025]")
+            last = date.today().year
+            early = [y for y in years if y < MIN_YEAR]
+            if early:
+                raise RunParamsError(f"Свод за {early[0]} год загрузить нельзя. Минобрнауки публикует своды "
+                                     f"с {MIN_YEAR} года")
+            future = [y for y in years if y > last]
+            if future:
+                raise RunParamsError(f"Свод за {future[0]} год ещё не опубликован. Свод за год выходит весной следующего года")
 
     def run(self, ctx: RunContext) -> None:
+        self.validate_params(ctx.params)
         # Разметка ячеек и справочник по сохранённым архивам не зависят от сети
         if self._backfill_cells(ctx):
             ctx.derived_changed = True
@@ -74,21 +139,46 @@ class Minobr1PkSource(Source):
             raise RuntimeError("На странице Минобрнауки не найдено ни одной ссылки на своды 1-ПК")
         ctx.info(f"Найдены своды за годы {', '.join(map(str, sorted(archives)))}")
 
-        years = ctx.params.get("years") or [max(archives)]
-        for year in sorted(int(y) for y in years):
-            if year not in archives:
-                ctx.warning(f"Свод за {year} год на странице не найден")
-                continue
+        years = sorted(ctx.params.get("years") or [max(archives)])
+        missing = [y for y in years if y not in archives]
+        if missing:
+            published = sorted(y for y in archives if y >= MIN_YEAR)
+            what = f"за {missing[0]} год" if len(missing) == 1 else f"за {', '.join(map(str, missing))} годы"
+            available = (f"Доступны для загрузки своды за {published[0]}–{published[-1]} годы" if published
+                         else "Подходящих для загрузки сводов на сайте нет")
+            raise RunParamsError(f"Свода {what} на сайте Минобрнауки нет. {available}")
+        self._announce_size(ctx, [archives[y] for y in years])
+        # От новых к старым, чтобы бланк каждого года сопоставлялся с ближайшим более новым
+        for year in sorted(years, reverse=True):
             self._load_year(ctx, year, archives[year], force=bool(ctx.params.get("force")))
+
+    @staticmethod
+    def _announce_size(ctx: RunContext, urls: list[str]) -> None:
+        """Полный объём загрузки до скачивания – по размерам файлов из HEAD-запросов. Если сайт размер не отдал,
+        объём складывается по мере скачивания."""
+        sizes = []
+        for url in urls:
+            try:
+                size = ctx.http.request("HEAD", url).headers.get("Content-Length", "")
+            except Exception:  # noqa: BLE001 – размер нужен только для журнала загрузок
+                return
+            if not size.isdigit():
+                return
+            sizes.append(int(size))
+        ctx.progress.begin_files(sum(sizes))
 
     def _load_year(self, ctx: RunContext, year: int, url: str, force: bool) -> None:
         file_name = unquote(url.rsplit("/", 1)[-1])
-        if not file_name.lower().endswith(".zip"):
-            ctx.warning(f"{year} – формат «{file_name}» пока не поддерживается (ожидается ZIP)")
-            return
+        if not file_name.lower().endswith(FILE_TYPES):
+            raise RunParamsError(f"{year} – формат файла «{file_name}» не поддерживается, ожидается zip, rar, xlsx или xls")
 
         started = time.monotonic()
-        response = ctx.http.get(url)
+        response = ctx.http.get(url, expect_size=True)
+        problem = not_a_file(response, file_name)
+        if problem:
+            # Страница не сохраняется в файлы источника, по ней ошибка разбора архива была бы непонятной
+            raise SourceUnavailable(f"{year} – {problem}. Возможно, на сайте Минобрнауки идут технические работы "
+                                    f"или файл перенесён. Повторите загрузку позже", kind=problem_kind(response))
         content = response.content
         ctx.info(f"{year} – скачан {file_name}, {len(content) / 1_048_576:.1f} МБ за {time.monotonic() - started:.1f} с")
         self._process_archive(ctx, year, url, file_name, content, force)
@@ -125,12 +215,12 @@ class Minobr1PkSource(Source):
 
         storage = paths.runtime_root() / "files" / self.code
         storage.mkdir(parents=True, exist_ok=True)
-        stored = storage / f"{year}_{sha[:16]}.zip"
+        stored = storage / f"{year}_{sha[:16]}{Path(file_name).suffix.lower() or '.zip'}"
         if not stored.exists():
             stored.write_bytes(content)
 
         started = time.monotonic()
-        workbooks = self._parse_archive(ctx, year, content)
+        workbooks = self._parse_archive(ctx, year, content, file_name)
         if not workbooks:
             raise RuntimeError(f"{year} – в архиве не удалось разобрать ни одной книги")
         ctx.info(f"{year} – разбор книг занял {time.monotonic() - started:.1f} с")
@@ -147,6 +237,10 @@ class Minobr1PkSource(Source):
                      str(stored.relative_to(paths.runtime_root()))),
                 ).fetchone()["id"]
             version_id, signature = self._ensure_version(ctx, conn, year, workbooks)
+            if needs_rebuild(conn, version_id) or catalog_outdated(conn):
+                reset_catalog(conn)
+                ctx.info(f"{year} – соответствие старых версий бланка пересобирается (бланк встаёт между сопоставленными "
+                         f"версиями или обновлены правила сопоставления)")
             total_rules, added_rules = sync_rules(conn, version_id)
             ctx.info(f"{year} – контрольных соотношений в подписях бланка {total_rules}, новых правил качества {added_rules}")
             self._sync_catalog(ctx, conn)
@@ -156,16 +250,14 @@ class Minobr1PkSource(Source):
                 ctx.set_watermark(conn, str(year))
         ctx.info(f"{year} – запись в хранилище заняла {time.monotonic() - started:.1f} с")
 
-    def _parse_archive(self, ctx: RunContext, year: int, content: bytes) -> dict[str, Workbook]:
-        archive = zipfile.ZipFile(BytesIO(content))
-        members = [info for info in archive.infolist() if _zip_name(info).lower().endswith(".xlsx")]
-        ctx.info(f"{year} – книг в архиве {len(members)}, разбор…")
+    def _parse_archive(self, ctx: RunContext, year: int, content: bytes, file_name: str) -> dict[str, Workbook]:
+        members = workbook_files(file_name, content)
+        ctx.info(f"{year} – книг в файле {len(members)}, разбор…")
         result: dict[str, Workbook] = {}
-        for index, info in enumerate(members, 1):
+        for index, (name, data) in enumerate(members, 1):
             ctx.check_cancelled()
-            name = _zip_name(info)
             try:
-                workbook = parse_workbook(archive.read(info))
+                workbook = parse_workbook(data, name)
             except Exception as exc:  # noqa: BLE001 – повреждённая книга не останавливает остальные
                 ctx.warning(f"{name} – книга не разобрана ({type(exc).__name__}, {exc})")
                 ctx.stats.rejected += 1
@@ -238,7 +330,7 @@ class Minobr1PkSource(Source):
         stats = sync_catalog(conn)
         for version_id, counts in stats.items():
             titles = {"defined": "определено показателей", "same": "совпало", "label": "перенумеровано", "leaf": "по нижнему уровню шапки",
-                      "new": "без пары в текущем бланке"}
+                      "expert": "задано экспертом", "new": "без пары в текущем бланке"}
             ctx.info(f"Справочник показателей, версия бланка №{version_id} – " +
                      ", ".join(f"{titles[k]} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1])))
         return bool(stats)
@@ -248,6 +340,9 @@ class Minobr1PkSource(Source):
         Возвращает True, если что-то добавлено.
         """
         with connection("etl") as conn:
+            if catalog_outdated(conn):
+                reset_catalog(conn)
+                ctx.info("Правила сопоставления бланков обновлены, соответствие прежних версий пересобирается")
             incomplete = conn.execute(
                 """select count(*) as n from core.form_versions v
                     where not exists (select 1 from core.form_cells c where c.version_id = v.id)
@@ -268,12 +363,12 @@ class Minobr1PkSource(Source):
             if not path.exists():
                 ctx.warning(f"Версия бланка №{row['id']} – архив {path.name} не найден, реестр ячеек не заполнен")
                 continue
-            archive = zipfile.ZipFile(path)
-            member = next((i for i in archive.infolist() if _zip_name(i).rsplit("/", 1)[-1] == row["workbook_name"]), None)
+            member = next(((name, data) for name, data in workbook_files(path.name, path.read_bytes())
+                           if name.rsplit("/", 1)[-1] == row["workbook_name"]), None)
             if member is None:
                 ctx.warning(f"Версия бланка №{row['id']} – в архиве нет книги {row['workbook_name']}")
                 continue
-            workbook = parse_workbook(archive.read(member))
+            workbook = parse_workbook(member[1], member[0])
             with connection("etl") as conn:
                 signature = conn.execute("select signature from core.form_versions where id = %s", (row["id"],)).fetchone()["signature"]
                 if workbook.structure_signature() != signature:
@@ -297,7 +392,9 @@ class Minobr1PkSource(Source):
             ctx.check_cancelled()
             short = name.rsplit("/", 1)[-1]
             cells = sum(len(s.cells) for s in wb.sections.values())
-            code = territories.resolve_name(wb.territory_name) or territories.resolve_name(short.removesuffix(".xlsx"))
+            code = territories.resolve_name(wb.territory_name) or territories.resolve_name(Path(short).stem)
+            if code is None and len(workbooks) == 1:
+                code = "RU"  # своды 2014–2017 годов опубликованы одной книгой по РФ
             problem = None
             if code is None:
                 problem = f"территория «{wb.territory_name}» не найдена в справочнике"
@@ -364,5 +461,7 @@ class Minobr1PkSource(Source):
         ctx.info(f"{year} – загружено книг {loaded} из {len(workbooks)}, значений {total}, из них новых {counts['inserted']}, "
                  f"изменённых {counts['updated']}, удалённых {removed}")
         missing = sorted(name for code, name in territories.names.items() if code not in seen)
-        if missing:
+        if len(workbooks) == 1 and "RU" in seen:
+            ctx.info(f"{year} – свод опубликован только по Российской Федерации, без округов и субъектов")
+        elif missing:
             ctx.info(f"{year} – в своде нет данных по территориям справочника ({', '.join(missing)})")

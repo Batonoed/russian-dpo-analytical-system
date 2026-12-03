@@ -45,6 +45,13 @@ collector:
   directory:
   check_interval_minutes: 60
 
+# Повтор плановой загрузки, завершившейся ошибкой: через after_hours часов, не больше max_retries раз подряд.
+# Дальше источник ждёт следующего запуска по расписанию
+load_retry:
+  enabled: true
+  after_hours: 6
+  max_retries: 3
+
 # Прогноз месячных показателей рынка труда
 labour_forecast:
   horizon_months: 6

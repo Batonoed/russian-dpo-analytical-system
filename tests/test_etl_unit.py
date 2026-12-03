@@ -179,3 +179,359 @@ def test_collector_retries(monkeypatch, tmp_path):
     calls.clear()
     monkeypatch.setattr(sys, "argv", ["collector.py", "--from", "2026-09-01T00:00:00", "--to", "2026-09-01T01:00:00"])
     assert collector.main() == 1 and calls == [1]
+
+
+@pytest.mark.parametrize("params, ok", [
+    ({}, True),
+    ({"years": [2019, 2025]}, True),
+    ({"years": [2024], "force": True}, True),
+    ({"reparse": True, "years": [2025]}, True),
+    ({"years": [2013]}, False),
+    ({"years": [2014, 2018]}, True),
+    ({"years": [2100]}, False),
+    ({"years": []}, False),
+    ({"years": 2024}, False),
+    ({"years": ["2024"]}, False),
+    ({"years": [True]}, False),
+    ({"force": "да"}, False),
+    ({"yers": [2024]}, False),
+])
+def test_pk_params_validation(params, ok):
+    from dpo_monitor.etl.base import RunParamsError
+    from dpo_monitor.etl.sources.minobr_1pk import Minobr1PkSource
+
+    if ok:
+        Minobr1PkSource().validate_params(params)
+    else:
+        with pytest.raises(RunParamsError):
+            Minobr1PkSource().validate_params(params)
+
+
+def test_pk_missing_year_is_error(monkeypatch):
+    """Свода за год нет на сайте – загрузка завершается ошибкой со списком доступных лет, ничего не скачивая."""
+    from types import SimpleNamespace
+
+    from dpo_monitor.etl.base import RunParamsError
+    from dpo_monitor.etl.sources.minobr_1pk import Minobr1PkSource
+
+    page = "".join(f'<a href="/upload/{y}/svod.zip">Своды 1-ПК за {y} год</a>' for y in range(2014, 2026))
+    requested = []
+    ctx = SimpleNamespace(params={"years": [2026]}, derived_changed=False, info=lambda m: None, warning=lambda m: None,
+                          http=SimpleNamespace(get=lambda url: requested.append(url) or SimpleNamespace(text=page)))
+    source = Minobr1PkSource()
+    monkeypatch.setattr(source, "_backfill_cells", lambda ctx: False)
+    with pytest.raises(RunParamsError, match="за 2026 год на сайте Минобрнауки нет.*2014–2025"):
+        source.run(ctx)
+    assert len(requested) == 1  # только страница со ссылками, архивы не скачивались
+
+
+MAINTENANCE_PAGE = ("<!DOCTYPE html><html><head><title>Министерство Науки и высшего Образования</title></head><body>"
+                    "<h2 style=\"font-size: 16px\">\n  Ведутся технические работы.&nbsp;Приносим извинения.\n</h2></body></html>")
+
+
+def maintenance_handler(request):
+    """Каталог файлов на техработах – переадресация на заглушку, как у Минобрнауки 03.11.2026."""
+    if request.url.host == "noaccess.example.test":
+        return httpx.Response(200, text=MAINTENANCE_PAGE, headers={"Content-Type": "text/html; charset=UTF-8"})
+    return httpx.Response(302, headers={"Location": "https://noaccess.example.test/maintenance/"})
+
+
+def test_not_a_file_detects_page_instead_of_archive():
+    from dpo_monitor.etl.http import not_a_file
+
+    def ok(content, name):
+        return not_a_file(httpx.Response(200, content=content, headers={"Content-Type": "text/html"}), name)
+
+    assert ok(b"PK\x03\x04rest", "Своды 1-ПК 2025.zip") is None  # формат по байтам, а не по Content-Type
+    assert ok(b"PK\x03\x04rest", "2014.xlsx") is None
+    assert ok(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1rest", "2015.xls") is None
+    assert ok(b"Rar!\x1a\x07\x00", "1-PK_za_2018.rar") is None
+    assert ok(b"", "svod.zip") == "вместо файла «svod.zip» сайт вернул пустой ответ (Content-Type text/html)"
+    assert "первые байты 52 61 72 21" in ok(b"Rar!\x1a\x07\x00", "svod.zip")
+
+    response = make_client(maintenance_handler).get("https://example.test/upload/svod.zip")
+    problem = not_a_file(response, "svod.zip")
+    assert problem == ("вместо файла «svod.zip» сайт вернул страницу HTML (переадресация на "
+                       "https://noaccess.example.test/maintenance/, Content-Type text/html, "
+                       "«Ведутся технические работы. Приносим извинения.»)")
+
+
+def test_pk_page_instead_of_archive_is_not_stored(monkeypatch, tmp_path):
+    """Заглушка вместо архива – понятная ошибка источника, в файлы источника ничего не пишется."""
+    from types import SimpleNamespace
+
+    from dpo_monitor import paths
+    from dpo_monitor.etl.sources.minobr_1pk import Minobr1PkSource
+
+    monkeypatch.setattr(paths, "runtime_root", lambda: tmp_path)
+    source = Minobr1PkSource()
+    monkeypatch.setattr(source, "_process_archive", lambda *a, **k: pytest.fail("заглушка ушла в разбор архива"))
+    ctx = SimpleNamespace(http=make_client(maintenance_handler), info=lambda m: None)
+    with pytest.raises(SourceUnavailable, match=r"^2025 – вместо файла «Своды 1-ПК 2025\.zip» сайт вернул страницу HTML "
+                                                r"\(переадресация на https://noaccess\.example\.test/maintenance/.*технические работы"):
+        source._load_year(ctx, 2025, "https://example.test/upload/2026/04/Своды 1-ПК 2025.zip", force=False)
+    assert not any(tmp_path.iterdir())
+
+
+def test_transfer_meter_counts_file_size_and_rolls_back_broken_response():
+    from dpo_monitor.etl.base import TransferProgress
+
+    body = b"x" * 5000
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if request.url.path == "/file" and calls["n"] == 1:
+            raise httpx.ReadError("обрыв")
+        return httpx.Response(200, content=body if request.url.path == "/file" else b"page",
+                              headers={"Content-Length": str(len(body) if request.url.path == "/file" else 4)})
+
+    progress = TransferProgress()
+    client = HttpClient(lambda level, msg: None, retries=3, min_interval=0, backoff_start=0.01, backoff_max=0.05,
+                        transport=httpx.MockTransport(handler), meter=progress)
+    client.get("https://example.test/page")
+    assert client.get("https://example.test/file", expect_size=True).content == body
+    assert progress.received_bytes == 5004 and progress.total == 5004  # страница входит в объём после скачивания
+    assert progress.average_speed() is None or progress.average_speed() > 0  # таймер Windows грубее 1 мс
+    progress.estimate_total(9000)
+    progress.finish()
+    assert progress.total == 5004 and not progress.estimated  # оценка заменяется фактическим объёмом
+
+
+def test_trudvsem_window_names_and_gaps():
+    from datetime import datetime, timedelta, timezone
+
+    from dpo_monitor.etl.sources.trudvsem import gaps, human_size, parse_window_name, window_name
+
+    t0 = datetime(2026, 9, 27, 10, 40, 3, tzinfo=timezone.utc)
+    middle = t0 + timedelta(hours=1, microseconds=500)
+    name = window_name(t0, middle, 812, t0 + timedelta(days=1))
+    assert ":" not in name and parse_window_name(name) == (t0, middle, 812, t0 + timedelta(days=1))
+    assert parse_window_name("run44_incremental.jsonl.gz") is None
+    end = t0 + timedelta(hours=10)
+    covered = [(t0 + timedelta(hours=2), t0 + timedelta(hours=3)), (t0, t0 + timedelta(hours=1))]
+    assert gaps(t0, end, covered) == [(t0 + timedelta(hours=1), t0 + timedelta(hours=2)), (t0 + timedelta(hours=3), end)]
+    assert gaps(t0, end, [(t0, end)]) == []
+    assert human_size(512) == "512 Б" and human_size(46.5 * 1048576) == "46.5 МБ"
+
+
+def test_trudvsem_collect_resumes_from_saved_windows(tmp_path):
+    """Окна, скачанные до перезапуска, повторно не запрашиваются. Страницы окна пишутся по порядку."""
+    import gzip
+    import json
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs
+
+    from dpo_monitor.etl.base import TransferProgress
+    from dpo_monitor.etl.sources import trudvsem
+
+    t0 = datetime(2026, 9, 27, tzinfo=timezone.utc)
+    end = t0 + timedelta(hours=4)
+    pending = tmp_path / "pending"
+    pending.mkdir()
+    old = pending / trudvsem.window_name(t0, t0 + timedelta(hours=2), 1, t0)
+    with gzip.open(old, "wt", encoding="utf-8") as f:
+        f.write(json.dumps({"id": "old"}) + "\n")
+    requested = []
+
+    def handler(request):
+        q = {k: v[0] for k, v in parse_qs(request.url.query.decode()).items()}
+        requested.append((q["modifiedFrom"], q["limit"], q["offset"]))
+        if q["limit"] == "1":
+            return httpx.Response(200, json={"meta": {"total": 150}})
+        page = int(q["offset"])
+        return httpx.Response(200, json={"results": {"vacancies": [{"vacancy": {"id": f"p{page}-{i}"}} for i in range(100 if page == 0 else 50)]}})
+
+    progress = TransferProgress()
+    ctx = SimpleNamespace(http=HttpClient(lambda level, msg: None, min_interval=0, transport=httpx.MockTransport(handler), meter=progress),
+                          progress=progress, info=lambda m: None)
+    stats = {"records": 0, "truncated": 0, "windows": 0, "fetched_from": end}
+    files = trudvsem.TrudvsemSource()._collect(ctx, t0, end, pending, stats)
+    assert {r[0] for r in requested} == {"2026-09-27T02:00:00Z"}  # только непокрытая часть окна
+    assert files[0] == old and len(files) == 2 and stats["records"] == 151 and stats["fetched_from"] == t0
+    with gzip.open(files[1], "rt", encoding="utf-8") as f:
+        ids = [json.loads(line)["id"] for line in f]
+    assert ids[0] == "p0-0" and ids[100] == "p1-0" and len(ids) == 150
+    assert progress.total is not None and progress.estimated
+
+
+def test_transfer_progress_counts_local_files():
+    from dpo_monitor.etl.base import TransferProgress
+
+    progress = TransferProgress()
+    progress.local(1500)
+    progress.local(500)
+    progress.finish()
+    assert progress.received_bytes == progress.total == 2000 and not progress.estimated
+    assert progress.average_speed() > 0  # без сетевых запросов – объём за время загрузки
+
+
+def test_transfer_progress_known_file_sizes():
+    """Полный объём известен заранее, служебные запросы до этого в загруженное не входят."""
+    from dpo_monitor.etl.base import TransferProgress
+
+    progress = TransferProgress()
+    progress.received(700)  # страница со ссылками
+    progress.begin_files(5000)
+    progress.expected(5000)  # Content-Length при скачивании не удваивает объём
+    progress.received(2000)
+    assert (progress.received_bytes, progress.total) == (2000, 5000)
+    progress.received(3000)
+    progress.finish()
+    assert progress.received_bytes == progress.total == 5000
+
+
+def test_retry_due():
+    from datetime import datetime, timedelta, timezone
+
+    from dpo_monitor.etl.scheduler import retry_due
+
+    now = datetime(2026, 11, 11, 18, 0, tzinfo=timezone.utc)
+
+    def run(status, trigger="schedule", hours_ago=7):
+        return {"status": status, "trigger_type": trigger, "finished_at": now - timedelta(hours=hours_ago)}
+
+    assert retry_due([run("failed"), run("success")], now, 6, 3) == (now - timedelta(hours=1), 1)
+    # шесть часов ещё не прошли
+    assert retry_due([run("failed", hours_ago=2)], now, 6, 3) is None
+    # третий повтор подряд ещё разрешён, четвёртый уже нет
+    assert retry_due([run("failed")] * 3 + [run("success")], now, 6, 3)[1] == 3
+    assert retry_due([run("failed")] * 4, now, 6, 3) is None
+    # ошибку ручной загрузки инженер видит сам, успешные и идущие загрузки не повторяются
+    assert retry_due([run("failed", "manual")], now, 6, 3) is None
+    assert retry_due([run("success")], now, 6, 3) is None
+    assert retry_due([run("running")], now, 6, 3) is None
+    assert retry_due([], now, 6, 3) is None
+
+
+def test_rosstat_names_match_renamed_files():
+    from dpo_monitor.etl.sources.rosstat_labour import candidate_urls, file_key, name_variants
+
+    assert file_key("trud_2_15-72.xlsx") == file_key("trud-2_15-72.xlsx")
+    assert file_key("trud_2_15-72.xlsx") != file_key("trud-2_15-s.xlsx")
+    assert name_variants("trud_2_15-72.xlsx") == ["trud_2_15-72.xlsx", "trud-2_15-72.xlsx"]
+    links = {file_key("trud-2_15-72.xlsx"): "https://rosstat.gov.ru/storage/mediabank/trud-2_15-72.xlsx"}
+    assert candidate_urls("trud_2_15-72.xlsx", links) == [
+        "https://rosstat.gov.ru/storage/mediabank/trud-2_15-72.xlsx",
+        "https://rosstat.gov.ru/storage/mediabank/trud_2_15-72.xlsx"]
+
+
+def test_rosstat_download_falls_back_and_explains_missing_book():
+    from types import SimpleNamespace
+
+    from dpo_monitor.etl.sources.rosstat_labour import RosstatLabourSource
+
+    book = b"PK\x03\x04" + b"0" * 100
+
+    def handler(request):
+        return httpx.Response(200, content=book) if request.url.path.endswith("/trud-2_15-72.xlsx") else httpx.Response(404)
+
+    messages = []
+    ctx = SimpleNamespace(http=make_client(handler), info=messages.append)
+    urls = ["https://example.test/storage/mediabank/trud_2_15-72.xlsx",
+            "https://example.test/storage/mediabank/trud-2_15-72.xlsx"]
+    assert RosstatLabourSource()._download(ctx, "trud_2_15-72.xlsx", urls) == (urls[1], book)
+    assert messages == ["trud_2_15-72.xlsx – на сайте книга называется trud-2_15-72.xlsx"]
+
+    with pytest.raises(SourceUnavailable, match=r"^trud_3_15-72\.xlsx – книги нет на сайте Росстата") as exc:
+        RosstatLabourSource()._download(ctx, "trud_3_15-72.xlsx", ["https://example.test/a.xlsx", "https://example.test/b.xlsx"])
+    assert exc.value.status == 404
+
+
+def test_rosstat_one_missing_book_does_not_stop_others(monkeypatch):
+    from contextlib import contextmanager
+    from datetime import date
+    from types import SimpleNamespace
+
+    from dpo_monitor.etl.sources import rosstat_labour
+
+    class Conn:
+        def execute(self, sql, *args):
+            rows = [{"code": "employed_3m", "source_file": "trud_2_15-72.xlsx"},
+                    {"code": "unemployed_3m", "source_file": "trud_3_15-72.xlsx"}]
+            return SimpleNamespace(fetchall=lambda: rows, fetchone=lambda: {"p": date(2026, 7, 1)})
+
+    @contextmanager
+    def connection(role):
+        yield Conn()
+
+    monkeypatch.setattr(rosstat_labour, "connection", connection)
+    source = rosstat_labour.RosstatLabourSource()
+    monkeypatch.setattr(source, "_page_links", lambda ctx: {})
+    loaded = []
+
+    def load_file(ctx, file_name, indicators, urls, force):
+        if file_name.startswith("trud_2"):
+            raise SourceUnavailable(f"{file_name} – книги нет на сайте Росстата", status=404)
+        loaded.append(file_name)
+
+    monkeypatch.setattr(source, "_load_file", load_file)
+    warnings = []
+    ctx = SimpleNamespace(use_ca_bundle=lambda path: None, params={}, warning=warnings.append)
+    with pytest.raises(SourceUnavailable, match=r"^Не загружены книги trud_2_15-72\.xlsx.*есть по 07\.2026"):
+        source.run(ctx)
+    assert loaded == ["trud_3_15-72.xlsx"]
+    assert warnings == ["trud_2_15-72.xlsx – книги нет на сайте Росстата"]
+
+
+def test_failure_kinds():
+    import zipfile
+
+    import psycopg
+
+    from dpo_monitor.etl.failures import classify
+    from dpo_monitor.etl.http import problem_kind
+
+    assert SourceUnavailable("x", status=404).kind == "missing"
+    assert SourceUnavailable("x", status=503).kind == "unavailable"
+    assert SourceUnavailable("x").kind == "unavailable"
+    assert SourceUnavailable("x", kind="certificate").kind == "certificate"
+    assert problem_kind(httpx.Response(200, content=b"\xef\xbb\xbf  <!DOCTYPE html><html>")) == "maintenance"
+    assert problem_kind(httpx.Response(200, content=b"%PDF-1.7")) == "format"
+    assert classify(zipfile.BadZipFile("File is not a zip file")) == "format"
+    assert classify(KeyError("Лист 3")) == "format"
+    assert classify(psycopg.OperationalError("connection lost")) == "internal"
+    assert classify(RuntimeError("?")) == "internal"
+
+
+def test_failure_retry_plan_and_message():
+    from datetime import datetime, timedelta, timezone
+
+    from dpo_monitor.etl.failures import engineer_message, retry_plan
+
+    finished = datetime(2026, 11, 11, 8, 26, tzinfo=timezone.utc)
+
+    def run(status="failed", trigger="schedule", kind="missing"):
+        return {"status": status, "trigger_type": trigger, "finished_at": finished, "error_kind": kind}
+
+    plan = retry_plan([run(), run("success", kind=None)], 6, 3)
+    assert plan == {"mode": "retry", "at": finished + timedelta(hours=6), "attempt": 1, "max": 3}
+    assert engineer_message("Рынок труда (Росстат)", "missing", plan) == (
+        "Рынок труда (Росстат) – файла нет на сайте источника. Система повторит загрузку 11.11.2026 17:26 МСК "
+        "(повтор 1 из 3). Откройте страницу раздела источника и проверьте, опубликован ли файл. Если файл перенесён "
+        "в другой раздел, сообщите разработчику.")
+    assert retry_plan([run()] * 4, 6, 3) == {"mode": "exhausted"}
+    assert retry_plan([run(kind="format")], 6, 3) == {"mode": "no_retry"}
+    assert retry_plan([run(trigger="manual")], 6, 3) == {"mode": "manual"}
+    assert retry_plan([run("success")], 6, 3) is None
+    next_run = datetime(2026, 12, 1, 3, 0, tzinfo=timezone.utc)
+    assert "следующая загрузка по расписанию 01.12.2026 06:00 МСК" in engineer_message("1-ПК", "format", {"mode": "no_retry"}, next_run)
+    # запуски до появления вида сбоя повторяются как раньше
+    assert retry_plan([run(kind=None)], 6, 3)["mode"] == "retry"
+
+
+def test_failure_kind_of_old_runs():
+    from dpo_monitor.etl.failures import kind_of
+
+    def old(message):
+        return {"status": "failed", "error_kind": None, "error_message": message}
+
+    assert kind_of(old("https://rosstat.gov.ru/storage/mediabank/trud_2_15-72.xlsx – HTTP 404")) == "missing"
+    assert kind_of(old("2025 – вместо файла «Своды 1-ПК 2025.zip» сайт вернул страницу HTML")) == "maintenance"
+    assert kind_of(old("Источник недоступен после 5 попыток. ConnectTimeout – timed out")) == "unavailable"
+    assert kind_of(old("BadZipFile – File is not a zip file")) == "format"
+    assert kind_of(old("Не загружены книги trud_2_15-72.xlsx, подробности в журнале выше")) == "missing"
+    assert kind_of(old("Сбой исполнителя загрузок")) == "internal"
+    assert kind_of({"status": "failed", "error_kind": "params", "error_message": "missing"}) == "params"
+    assert kind_of({"status": "success", "error_kind": None, "error_message": None}) is None

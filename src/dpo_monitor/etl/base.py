@@ -4,13 +4,15 @@ from __future__ import annotations
 import hashlib
 import logging
 import threading
+import time
 from abc import ABC, abstractmethod
+from collections import deque
 from dataclasses import dataclass, field
 
 from psycopg.types.json import Jsonb
 
 from dpo_monitor.db.pool import connection
-from dpo_monitor.etl.http import HttpClient
+from dpo_monitor.etl.http import HttpClient, TransferMeter
 
 log = logging.getLogger("dpo_monitor.etl")
 
@@ -24,8 +26,145 @@ class RunStats:
     rejected: int = 0
 
 
+class TransferProgress(TransferMeter):
+    """Объём и скорость скачивания загрузки, сохраняются в meta.load_runs не чаще раза в SAVE_EVERY секунд."""
+
+    WINDOW = 20.0  # окно текущей скорости, с
+    SAVE_EVERY = 2.0
+
+    def __init__(self, run_id: int | None = None) -> None:
+        self.run_id = run_id
+        self.received_bytes = 0
+        self.total: int | None = None
+        self.estimated = False
+        self.fixed = False  # полный объём известен заранее (размеры файлов)
+        self._lock = threading.Lock()
+        self._samples: deque[tuple[float, int]] = deque()
+        self._active = 0
+        self._busy = 0.0  # время, когда шёл хотя бы один запрос
+        self._busy_since = 0.0
+        self._saved_at = 0.0
+        self._created = time.monotonic()
+
+    def started(self) -> None:
+        with self._lock:
+            if self._active == 0:
+                self._busy_since = time.monotonic()
+            self._active += 1
+
+    def finished(self) -> None:
+        with self._lock:
+            self._active -= 1
+            if self._active == 0:
+                self._busy += time.monotonic() - self._busy_since
+        self.save()
+
+    def received(self, size: int) -> None:
+        with self._lock:
+            self.received_bytes = max(0, self.received_bytes + size)
+            now = time.monotonic()
+            self._samples.append((now, self.received_bytes))
+            # Одна точка старше окна остаётся точкой отсчёта
+            while len(self._samples) > 1 and self._samples[1][0] <= now - self.WINDOW:
+                self._samples.popleft()
+        self.save()
+
+    def expected(self, size: int) -> None:
+        with self._lock:
+            if not (self.estimated or self.fixed):
+                self.total = max(0, (self.total or 0) + size)
+
+    def begin_files(self, total: int) -> None:
+        """Полный объём – сумма размеров файлов, известная до скачивания. Счёт загруженного начинается заново,
+        служебные запросы до этого (страница со ссылками) в объём не входят."""
+        with self._lock:
+            self.received_bytes, self.total, self.fixed, self.estimated = 0, total, True, False
+            self._samples.clear()
+            self._busy = 0.0
+            if self._active:
+                self._busy_since = time.monotonic()
+        self.save(force=True)
+
+    def local(self, size: int) -> None:
+        """Прочитанная с диска часть файла (импорт файлов сборщика)."""
+        with self._lock:
+            self.received_bytes += size
+            now = time.monotonic()
+            self._samples.append((now, self.received_bytes))
+            while len(self._samples) > 1 and self._samples[1][0] <= now - self.WINDOW:
+                self._samples.popleft()
+            if not (self.estimated or self.fixed):
+                self.total = (self.total or 0) + size
+        self.save()
+
+    def estimate_total(self, size: int) -> None:
+        """Оценка полного объёма для API, где размер известен только по скачанной части."""
+        with self._lock:
+            if self.fixed:
+                return
+            self.total, self.estimated = max(size, self.received_bytes), True
+
+    def current_speed(self) -> float | None:
+        """Текущая скорость, пока идут запросы, иначе средняя."""
+        with self._lock:
+            now = time.monotonic()
+            if self._active == 0:
+                return self._average(now)
+            span = min(self.WINDOW, self._busy_time(now))
+            if span <= 0:
+                return None
+            base = 0
+            for moment, size in self._samples:
+                if moment > now - self.WINDOW:
+                    break
+                base = size
+            return max(0.0, (self.received_bytes - base) / span)
+
+    def average_speed(self) -> float | None:
+        with self._lock:
+            return self._average(time.monotonic())
+
+    def _busy_time(self, now: float) -> float:
+        return self._busy + (now - self._busy_since if self._active else 0.0)
+
+    def _average(self, now: float) -> float | None:
+        # Без сетевых запросов (импорт с диска) – объём за всё время загрузки
+        busy = self._busy_time(now) or max(now - self._created, 1e-3)
+        return self.received_bytes / busy if busy > 0 and self.received_bytes else None
+
+    def finish(self, complete: bool = True) -> None:
+        """Скачивание закончено, скорость – средняя. У завершённой загрузки полный объём – фактически скачанный,
+        у прерванной остаётся известный или оценённый."""
+        with self._lock:
+            if complete and (self.total is None or self.estimated):
+                self.total, self.estimated = (self.received_bytes or None), False
+        self.save(force=True, final=True)
+
+    def save(self, force: bool = False, final: bool = False) -> None:
+        if self.run_id is None:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if not force and now - self._saved_at < self.SAVE_EVERY:
+                return
+            self._saved_at = now
+            received, total, estimated = self.received_bytes, self.total, self.estimated
+        speed = self.average_speed() if final else self.current_speed()
+        try:
+            with connection("etl") as conn:
+                conn.execute(
+                    """update meta.load_runs set bytes_received = %s, bytes_total = %s, bytes_total_estimated = %s,
+                              speed_bps = %s where id = %s""", (received, total, estimated, speed, self.run_id))
+        except Exception:  # учёт объёма не должен ронять загрузку
+            log.exception("Не удалось сохранить объём загрузки #%s", self.run_id)
+
+
 class RunCancelled(Exception):
     """Загрузка отменена пользователем."""
+
+
+class RunParamsError(Exception):
+    """Загрузку нельзя выполнить с такими параметрами. Текст показывается пользователю."""
 
 
 @dataclass
@@ -40,12 +179,13 @@ class RunContext:
     derived_changed: bool = False
 
     def __post_init__(self) -> None:
-        self.http = HttpClient(self.log, before_request=self.check_cancelled)
+        self.progress = TransferProgress(self.run_id)
+        self.http = HttpClient(self.log, before_request=self.check_cancelled, meter=self.progress)
 
     def use_ca_bundle(self, path) -> None:
         """Доверять только своему набору корневых сертификатов (источник с ведомственным УЦ)."""
         self.http.close()
-        self.http = HttpClient(self.log, before_request=self.check_cancelled, ca_bundle=path)
+        self.http = HttpClient(self.log, before_request=self.check_cancelled, ca_bundle=path, meter=self.progress)
 
     def check_cancelled(self) -> None:
         """Точка проверки отмены перед запросами и между этапами."""
@@ -107,6 +247,9 @@ class Source(ABC):
     data_format: str
     update_frequency: str
     default_schedule: str | None = None  # cron из пяти полей
+
+    def validate_params(self, params: dict) -> None:
+        """Проверка параметров ручного запуска до постановки в очередь, при ошибке RunParamsError."""
 
     @abstractmethod
     def run(self, ctx: RunContext) -> None:

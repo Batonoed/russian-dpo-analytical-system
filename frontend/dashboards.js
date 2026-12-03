@@ -147,7 +147,7 @@ export const SubjectDashboardTab = {
         xAxis: { type: 'value', min: floor, max: (v) => Math.max(3, Math.ceil(v.max)), interval: 1, ...ax,
           axisLabel: { color: c.muted, formatter: (v) => v === 0 ? '×1' : v > 0 ? `×${2 ** v}` : `÷${2 ** -v}` } },
         yAxis: { type: 'category', ...ax, splitLine: { show: false },
-          data: cov.map(r => `${r.okved_section}. ${r.name.length > 26 ? r.name.slice(0, 25) + '…' : r.name}`) },
+          data: cov.map(r => r.okved_section) },
         series: [{ name: 'Обеспеченность', type: 'bar', barMaxWidth: 22,
           data: cov.map(r => ({ value: r.log2_ratio === null ? floor : +r.log2_ratio.toFixed(3),
             itemStyle: { color: r.log2_ratio === null || r.log2_ratio < -0.263 ? c.danger : r.log2_ratio > 0.263 ? c.ok : c.muted },
@@ -177,6 +177,9 @@ export const SubjectDashboardTab = {
       return { ...p, total, rows: p.top.map(r => ({ ...r, share: total ? r.vacancies / total : null, width: 100 * r.vacancies / max })) };
     });
     function setBreakdownDays(days) { breakdownDays.value = days; load(); }
+    // Расшифровка букв разделов на графике обеспеченности
+    const coverageLegend = computed(() => [...(data.value?.coverage || [])]
+      .sort((a, b) => a.okved_section.localeCompare(b.okved_section)));
     const okvedLegend = computed(() => [...(data.value?.alignment || [])].filter(r => r.trained || r.dpo_vacancies)
       .sort((a, b) => a.okved_section.localeCompare(b.okved_section)));
     const mainRequirement = computed(() => {
@@ -229,7 +232,7 @@ export const SubjectDashboardTab = {
     return { territory, weeks, section, data, error, busy, load, select, ratingLevel, rating, sortBy, arrow, sort, deltaClass,
              reportUrl, print, premiumRows,
              coverageText, coverageShort, coverageClass, mainCoverage, sectionName,
-             breakdownDays, setBreakdownDays, profFeature, professions, mainRequirement, topProfession, REQUIREMENT_ABBR, okvedLegend,
+             breakdownDays, setBreakdownDays, profFeature, professions, mainRequirement, topProfession, REQUIREMENT_ABBR, okvedLegend, coverageLegend,
              trendEl, okvedEl, coverageEl, requirementsEl, num, percent, change, formatDate, formatDateTime };
   },
   template: `
@@ -444,6 +447,9 @@ export const SubjectDashboardTab = {
           <div class="card">
             <h3>Обеспеченность обучением по разделам ОКВЭД</h3>
             <div v-show="data.coverage.length" ref="coverageEl" class="chart"></div>
+            <ul class="abbr-list" v-if="coverageLegend.length">
+              <li v-for="r in coverageLegend" :key="r.okved_section"><b>{{ r.okved_section }}</b> – {{ r.name.charAt(0).toUpperCase() + r.name.slice(1) }}</li>
+            </ul>
             <p class="hint chart-note" v-if="data.coverage.length">Показано число обученных по 1-ПК на одну ДПО-вакансию относительно типичного субъекта (медианы субъектов) в том же разделе.
               ×1 означает уровень типичного субъекта, ÷2 вдвое меньше. Учитываются разделы, где за год не менее {{ data.state.coverage_min_vacancies || 30 }} ДПО-вакансий
               и таких субъектов по России не менее 5. Сверху разделы с наибольшим спросом.</p>
@@ -526,6 +532,16 @@ const FRESHNESS = {
 const LEVEL = { error: 'Ошибка', warning: 'Внимание', info: 'Сведения' };
 const QUALITY_STATUS = { passed: 'пройдено', warning: 'предупреждение', failed: 'ошибка', skipped: 'пропущено' };
 const FORECAST_STATUS = { running: 'выполняется', success: 'успешно', failed: 'ошибка', insufficient_data: 'недостаточно данных' };
+
+// Скрытые пользователем уведомления хранятся в браузере. Ключ – уровень, раздел и текст,
+// поэтому уведомление с изменившимся текстом (новый сбой, другое число случаев) показывается снова
+const DISMISSED_KEY = 'dpo.ops.dismissed';
+const NOTICE_STATUS = { ok: 'Система работает штатно', warning: 'Есть замечания', error: 'Требуется вмешательство' };
+const noticeKey = (a) => `${a.level}|${a.area}|${a.text}`;
+
+function readDismissed() {
+  try { return new Set(JSON.parse(localStorage.getItem(DISMISSED_KEY) || '[]')); } catch { return new Set(); }
+}
 
 export const OpsDashboardTab = {
   components: { StatusBadge },
@@ -612,15 +628,40 @@ export const OpsDashboardTab = {
     watch(forecastTargets, (list) => {
       if (list.length && !list.some(t => t.code === forecastTarget.value)) forecastTarget.value = list[0].code;
     });
+    const dismissed = ref(readDismissed());
+    const menuFor = ref(null);
+    const visibleAlerts = computed(() => (data.value?.alerts || []).filter(a => !dismissed.value.has(noticeKey(a))));
+    const hiddenCount = computed(() => (data.value?.alerts || []).length - visibleAlerts.value.length);
     const status = computed(() => {
-      const levels = (data.value?.alerts || []).map(a => a.level);
+      const levels = visibleAlerts.value.map(a => a.level);
       return levels.includes('error') ? 'error' : levels.includes('warning') ? 'warning' : 'ok';
     });
+    function storeDismissed(set) {
+      dismissed.value = set;
+      try { localStorage.setItem(DISMISSED_KEY, JSON.stringify([...set])); } catch { /* недоступно */ }
+    }
+    function toggleMenu(a) {
+      const key = noticeKey(a);
+      menuFor.value = menuFor.value === key ? null : key;
+    }
+    function dismiss(a) {
+      storeDismissed(new Set([...dismissed.value, noticeKey(a)]));
+      menuFor.value = null;
+    }
+    // «Восстановить» возвращает скрытые без запроса к серверу, «Актуализировать» запрашивает сразу
+    function restore() { storeDismissed(new Set()); }
+    async function refreshNow() {
+      clearInterval(timer);
+      await load();
+      timer = setInterval(load, 30000);
+    }
+    const closeMenu = (e) => { if (!e.target.closest?.('.notice-item')) menuFor.value = null; };
 
     watch(days, load);
-    onMounted(() => { load(); timer = setInterval(load, 30000); });
-    onUnmounted(() => clearInterval(timer));
+    onMounted(() => { load(); timer = setInterval(load, 30000); document.addEventListener('click', closeMenu); });
+    onUnmounted(() => { clearInterval(timer); document.removeEventListener('click', closeMenu); });
     return { days, data, error, load, runsEl, durationEl, forecastEl, totals, lastForecast, status, forecastTarget, forecastTargets,
+             visibleAlerts, hiddenCount, dismissed, menuFor, toggleMenu, dismiss, restore, refreshNow, noticeKey, NOTICE_STATUS,
              FRESHNESS, LEVEL, QUALITY_STATUS, FORECAST_STATUS, num, percent, bytes, hours, formatDateTime, formatDate, formatDuration };
   },
   template: `
@@ -634,13 +675,32 @@ export const OpsDashboardTab = {
       </div>
       <p v-if="error" class="error">{{ error }}</p>
       <template v-if="data">
-        <div class="card alerts" :class="'alerts-' + status">
-          <div class="section-head"><h3>{{ status === 'ok' ? 'Система работает штатно' : status === 'error' ? 'Требуется вмешательство' : 'Есть замечания' }}</h3>
-            <span class="hint">обновлено {{ formatDateTime(data.generated_at) }}, автообновление раз в 30 с</span></div>
-          <ul v-if="data.alerts.length">
-            <li v-for="(a, i) in data.alerts" :key="i" :class="'lvl-' + a.level"><span class="dot"></span><b>{{ a.area }}.</b> {{ a.text }}</li>
+        <div class="card notices" :class="'notices-' + status">
+          <div class="notices-head">
+            <div>
+              <h3>Уведомления<span v-if="visibleAlerts.length" class="count-badge">{{ visibleAlerts.length }}</span></h3>
+              <div class="hint"><span :class="'notices-state notices-state-' + status">{{ NOTICE_STATUS[status] }}</span>
+                · обновлено {{ formatDateTime(data.generated_at) }}, автообновление раз в 30 с</div>
+            </div>
+            <div class="notices-actions">
+              <button @click="refreshNow" title="Запросить уведомления сейчас, скрытые останутся скрытыми">Актуализировать</button>
+              <button @click="restore" :disabled="!dismissed.size" title="Вернуть все скрытые уведомления">Восстановить<template v-if="hiddenCount"> ({{ hiddenCount }})</template></button>
+            </div>
+          </div>
+          <ul v-if="visibleAlerts.length" class="notice-list">
+            <li v-for="a in visibleAlerts" :key="noticeKey(a)" class="notice-item" :class="['lvl-' + a.level, { open: menuFor === noticeKey(a) }]"
+                tabindex="0" role="button" aria-haspopup="menu" :aria-expanded="menuFor === noticeKey(a)"
+                @click="toggleMenu(a)" @keydown.enter.prevent="toggleMenu(a)" @keydown.esc="menuFor = null">
+              <span class="dot"></span>
+              <div class="notice-body"><div class="notice-area">{{ a.area }}</div><div>{{ a.text }}</div>
+                <div v-if="a.details" class="hint details">{{ a.details }}</div></div>
+              <div v-if="menuFor === noticeKey(a)" class="notice-menu" role="menu" @click.stop>
+                <button role="menuitem" @click="dismiss(a)">Удалить</button>
+              </div>
+            </li>
           </ul>
-          <p v-else class="muted">Источники свежие, сбоев за сутки нет, нарушений правил уровня «ошибка» нет.</p>
+          <p v-else-if="hiddenCount" class="muted notices-empty">Все уведомления скрыты. Кнопка «Восстановить» вернёт их.</p>
+          <p v-else class="muted notices-empty">Источники свежие, сбоев за сутки нет, нарушений правил уровня «ошибка» нет.</p>
         </div>
 
         <div class="kpi-cards">

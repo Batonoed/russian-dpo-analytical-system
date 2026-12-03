@@ -17,8 +17,10 @@ mart_readers = require_role("analyst", "engineer")
 core_readers = require_role("methodist", "engineer")
 
 
-def _years_and_territories(conn) -> tuple[list[int], list[dict]]:
-    years = [r["year"] for r in conn.execute("select distinct year from mart.pk_model_params order by year")]
+def _years_and_territories(conn, territory: str) -> tuple[list[int], list[dict]]:
+    # Своды 2014–2017 годов есть только по РФ, поэтому годы зависят от территории
+    years = [r["year"] for r in conn.execute(
+        "select distinct year from mart.pk_model_params where territory_code = %s order by year", (territory,))]
     territories = conn.execute(
         """select code, name, kind, federal_district_code from mart.dim_territory
             where kind in ('country', 'federal_district', 'region')
@@ -30,12 +32,12 @@ def _years_and_territories(conn) -> tuple[list[int], list[dict]]:
 def summary(territory: str = "RU", year: int | None = None, user: CurrentUser = Depends(mart_readers)) -> dict:
     """Параметры, структура обучения и ресурсы по территории и году."""
     with connection(user.role) as conn:
-        years, territories = _years_and_territories(conn)
+        years, territories = _years_and_territories(conn, territory)
+        if territory not in {t["code"] for t in territories}:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Территория не найдена")
         if not years:
             return {"ready": False, "years": [], "territories": territories}
         year = year if year in years else years[-1]
-        if territory not in {t["code"] for t in territories}:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Территория не найдена")
         params = conn.execute(
             """select p.param_code, p.param_group, d.group_name, p.param_name, p.unit, d.description, p.sort_order,
                       max(p.value::float8) filter (where p.year = %s) as value,
@@ -77,7 +79,8 @@ def indicators(q: str = Query("", max_length=100), section: str | None = None, t
         args.append(section)
     clause = ("where " + " and ".join(where)) if where else ""
     with connection(user.role) as conn:
-        years = [r["year"] for r in conn.execute("select distinct year from mart.pk_panel order by year")]
+        years = [r["year"] for r in conn.execute(
+            "select distinct year from mart.pk_panel where territory_code = %s order by year", (territory,))]
         rows = conn.execute(
             f"""select i.code, i.section_code, i.section_title, i.row_no, i.col_no, i.row_name, i.col_caption, i.name, i.unit,
                        i.first_year, i.last_year, i.years,
@@ -174,6 +177,7 @@ def mapping(user: CurrentUser = Depends(core_readers)) -> dict:
                       count(*) filter (where m.match_method = 'same') as same,
                       count(*) filter (where m.match_method = 'label') as label,
                       count(*) filter (where m.match_method = 'leaf') as leaf,
+                      count(*) filter (where m.match_method = 'expert') as expert,
                       count(*) filter (where m.match_method = 'new') as new
                  from core.pk_indicator_cells m
                 group by 1, 2 order by 1, string_to_array(m.section_code, '.')::int[]""").fetchall()

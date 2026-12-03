@@ -15,6 +15,7 @@ from fastapi.responses import Response
 
 from dpo_monitor import paths, reports
 from dpo_monitor.api.deps import CurrentUser, require_role
+from dpo_monitor.api.etl import run_title
 from dpo_monitor.db.pool import connection
 from dpo_monitor.etl import service
 from dpo_monitor.etl.runner import INTERRUPTED
@@ -317,7 +318,7 @@ def ops(days: int = Query(30, ge=7, le=180), user: CurrentUser = Depends(enginee
             """select d.day, d.source_code, d.runs, d.failed, d.cancelled, d.received, d.rejected, d.total_duration_sec::float8 as duration_sec
                  from mart.load_runs_daily d where d.day >= %s order by d.day, d.source_code""", (since,)).fetchall()
         problems = conn.execute(
-            """select r.id, r.source_code, s.name as source_name, r.status, r.trigger_type, r.queued_at, r.finished_at,
+            f"""select r.id, r.source_code, {run_title()} as source_name, r.status, r.trigger_type, r.queued_at, r.finished_at,
                       r.records_received, r.records_rejected, r.error_message
                  from meta.load_runs r join meta.sources s on s.code = r.source_code
                 where r.status in ('failed', 'partial', 'cancelled') order by r.id desc limit 10""").fetchall()
@@ -360,6 +361,10 @@ def ops(days: int = Query(30, ge=7, le=180), user: CurrentUser = Depends(enginee
                 order by pg_total_relation_size(relid) desc limit 8""").fetchall()
 
     alerts = []
+    try:
+        failures = service.scheduler.failure_notices() if service.scheduler else {}
+    except Exception:  # noqa: BLE001 – без сообщений о причине дашборд всё равно показывает счётчики
+        failures = {}
     for s in sources:
         norm = rules.get(s["code"], {}).get("max_hours") or FRESHNESS_NORM_HOURS.get(s["code"])
         s["norm_hours"] = norm
@@ -375,8 +380,16 @@ def ops(days: int = Query(30, ge=7, le=180), user: CurrentUser = Depends(enginee
                            "text": f"{s['name']} – данные не обновлялись {s['hours_since_success']:.0f} ч при норме {norm:.0f} ч"})
         else:
             s["freshness"] = "ok"
-        if s["failed_24h"]:
-            alerts.append({"level": "error", "area": "Загрузки", "text": f"{s['name']} – неуспешных загрузок за сутки {s['failed_24h']}"})
+        failure = failures.get(s["code"])
+        s["failure"] = failure
+        if failure:
+            # Сбой, который система устранит сама, – замечание, остальные требуют вмешательства инженера
+            level = "warning" if failure["retry_mode"] == "retry" else "error"
+            alerts.append({"level": level, "area": "Загрузки", "text": failure["message"],
+                           "details": f"Запуск №{failure['run_id']}. {failure['error']}" if failure["error"] else None})
+        elif s["failed_24h"]:
+            alerts.append({"level": "warning", "area": "Загрузки",
+                           "text": f"{s['name']} – неуспешных загрузок за сутки {s['failed_24h']}, последняя загрузка прошла"})
         if s["active_status"]:
             alerts.append({"level": "info", "area": "Загрузки",
                            "text": f"{s['name']} – загрузка {'выполняется' if s['active_status'] == 'running' else 'в очереди'}"})

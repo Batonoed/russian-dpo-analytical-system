@@ -65,6 +65,13 @@ class CollectorSettings(BaseModel):
     check_interval_minutes: int = 60
 
 
+class LoadRetrySettings(BaseModel):
+    """Повтор плановой загрузки, завершившейся ошибкой (сайт источника на техработах, файл временно убран)."""
+    enabled: bool = True
+    after_hours: int = 6
+    max_retries: int = 3
+
+
 class YamlSource(PydanticBaseSettingsSource):
     def get_field_value(self, field, field_name):  # pragma: no cover - не используется
         return None, field_name, False
@@ -86,6 +93,7 @@ class Settings(BaseSettings):
     forecast: ForecastSettings = ForecastSettings()
     labour_forecast: LabourForecastSettings = LabourForecastSettings()
     collector: CollectorSettings = CollectorSettings()
+    load_retry: LoadRetrySettings = LoadRetrySettings()
 
     @classmethod
     def settings_customise_sources(cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings):

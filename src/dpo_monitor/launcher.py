@@ -53,7 +53,8 @@ def lan_addresses() -> list[str]:
 
 
 class InstanceLock:
-    """Второй экземпляр не запускается, а открывает браузер."""
+    """Второй экземпляр не запускается, а открывает браузер. После аварийного завершения Windows может отдать
+    PID из блокировки другому процессу, поэтому экземпляр узнаётся по PID вместе со временем запуска процесса."""
 
     def __init__(self) -> None:
         self.path = paths.runtime_root() / "app.lock"
@@ -63,12 +64,19 @@ class InstanceLock:
             return None
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            process = psutil.Process(data.get("pid", -1))
+            started = data.get("started")
+            if started is not None:
+                same = abs(process.create_time() - started) < 1
+            else:  # блокировка прежних версий без времени запуска
+                same = process.name().lower().startswith(("dpoanalytics", "python"))
+        except (OSError, ValueError, TypeError, psutil.Error):
             return None
-        return data["url"] if psutil.pid_exists(data.get("pid", -1)) else None
+        return data.get("url") if same else None
 
     def acquire(self, url: str) -> None:
-        self.path.write_text(json.dumps({"pid": os.getpid(), "url": url}), encoding="utf-8")
+        self.path.write_text(json.dumps({"pid": os.getpid(), "started": psutil.Process().create_time(), "url": url}),
+                             encoding="utf-8")
 
     def release(self) -> None:
         self.path.unlink(missing_ok=True)

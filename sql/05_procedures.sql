@@ -32,7 +32,7 @@ begin
     select r.row_no, chr(ascii('A') + r.row_no - 2), r.name
       from core.form_rows r
      where r.section_code = '2.3.1' and r.row_no between 2 and 22
-       and r.version_id = (select max(version_id) from core.form_submissions);
+       and r.version_id = (select version_id from core.form_submissions order by year desc, version_id desc limit 1);
 
     -- Начало непрерывного наблюдения – дата первого полного среза
     select ((min(first_seen_at) at time zone 'UTC') + interval '3 hours')::date into v_collection_start from core.vacancies;
@@ -394,9 +394,6 @@ declare
     v_year     integer;
     v_new      integer;
     v_resolved integer;
-    v_is_rows  boolean;
-    v_registry boolean;
-    v_targets  integer[];
     r          record;
 begin
     insert into meta.quality_runs (load_run_id, started_by) values (p_load_run_id, p_user_id) returning id into v_run;
@@ -457,6 +454,8 @@ begin
     -- Уникальность, повторные публикации
     select params into v_params from meta.quality_rules where code = 'vac_duplicates' and is_enabled;
     if found then
+        -- Ждём окончания записи вакансий, иначе встречное обновление тех же строк даёт взаимную блокировку
+        lock table core.vacancies in share row exclusive mode;
         update core.vacancies set duplicate_of = null where duplicate_of is not null;
         with ordered as (
             select vacancy_id, creation_date,
@@ -640,8 +639,9 @@ begin
           from meta.quality_rules where code = 'fresh_1pk';
     end if;
 
-    -- Сверки 1-ПК между уровнями (РФ, округа, субъекты). Пустое поле ввода – ноль, ячейки «Х» не сравниваются,
-    -- агрегат проверяется, только если его свод за год загружен
+    -- Сверки 1-ПК между уровнями (РФ, округа, субъекты). Пустое поле ввода – ноль, ячейки «Х» и несуммируемые
+    -- показатели (средний год, код) не сравниваются. Агрегат проверяется, только если за год загружены
+    -- и его свод, и своды частей (2014–2017 – только РФ)
     if exists (select 1 from meta.quality_rules
                 where code in ('pk_regions_sum_ru', 'pk_districts_sum_ru', 'pk_regions_sum_district') and is_enabled) then
         create temp table if not exists tmp_pk_level (
@@ -678,10 +678,17 @@ begin
                                and p.section_code = a.section_code and p.row_no = a.row_no and p.col_no = a.col_no)
         select j.rule_code, j.year, j.agg_code, j.section_code, j.row_no, j.col_no, j.agg_value, j.parts_value
           from joined j
+          join levels lv on lv.rule_code = j.rule_code
           join core.form_submissions s on s.year = j.year and s.territory_code = j.agg_code
           left join core.form_cells c on c.version_id = s.version_id and c.section_code = j.section_code
                                      and c.row_no = j.row_no and c.col_no = j.col_no
-         where coalesce(c.is_input, true);
+         where coalesce(c.is_input, true)
+           and not exists (select 1 from core.pk_indicator_cells m join core.pk_indicators i on i.code = m.indicator_code
+                            where m.version_id = s.version_id and m.section_code = j.section_code and m.row_no = j.row_no
+                              and m.col_no = j.col_no and not i.is_additive)
+           and exists (select 1 from core.form_submissions ps join core.territories pt on pt.code = ps.territory_code
+                        where ps.year = j.year and pt.kind = lv.part_kind
+                          and (lv.agg_kind = 'country' or pt.parent_code = j.agg_code));
 
         insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem, deviation)
         select l.rule_code, 'core.form_1pk_values',
@@ -711,64 +718,99 @@ begin
     end if;
 
     -- Соотношения из подписей бланка. Пустое поле – ноль. Соотношение проверяется, где итог и хотя бы
-    -- одно слагаемое – поля ввода. Для версии без разметки ячеек – только при заполненных итоге и слагаемых
-    for r in select code, severity, params from meta.quality_rules
-              where check_type = 'control_ratio' and origin = 'form_caption' and is_enabled loop
-        v_is_rows := r.params ->> 'kind' in ('rows_sum', 'row_le');
-        select exists (select 1 from core.form_cells c where c.version_id = (r.params ->> 'version_id')::bigint)
-          into v_registry;
-        select coalesce(array_agg(t.idx), '{}')
-          into v_targets
-          from (select case when v_is_rows then c.col_no else c.row_no end as idx
-                  from core.form_cells c
-                 where c.version_id = (r.params ->> 'version_id')::bigint and c.section_code = r.params ->> 'section_code'
-                   and c.is_input and (case when v_is_rows then c.row_no else c.col_no end) = (r.params ->> 'target')::integer
-                intersect
-                select case when v_is_rows then c.col_no else c.row_no end
-                  from core.form_cells c
-                 where c.version_id = (r.params ->> 'version_id')::bigint and c.section_code = r.params ->> 'section_code'
-                   and c.is_input and (case when v_is_rows then c.row_no else c.col_no end)
-                                      = any (array(select jsonb_array_elements_text(r.params -> 'parts'))::integer[])) t;
-        with cells as (
-            select f.year, f.territory_code,
-                   case when r.params ->> 'kind' in ('rows_sum', 'row_le') then f.col_no else f.row_no end as idx,
-                   case when r.params ->> 'kind' in ('rows_sum', 'row_le') then f.row_no else f.col_no end as position,
-                   f.value
-              from core.form_1pk_values f
-             where f.version_id = (r.params ->> 'version_id')::bigint
-               and f.section_code = r.params ->> 'section_code'),
-        grouped as (
-            select year, territory_code, idx,
-                   max(value) filter (where position = (r.params ->> 'target')::integer) as total,
-                   sum(value) filter (where position = any (array(select jsonb_array_elements_text(r.params -> 'parts'))::integer[])) as parts,
-                   count(*) filter (where position = any (array(select jsonb_array_elements_text(r.params -> 'parts'))::integer[])) as n_parts
-              from cells
-             group by year, territory_code, idx),
-        checked as (
-            -- без граф, исключённых методистом
-            select year, territory_code, idx, coalesce(total, 0) as total, coalesce(parts, 0) as parts from grouped
-             where idx <> all (array(select (e ->> 'index')::integer from jsonb_array_elements(r.params -> 'exceptions') e))
-               and case when v_registry then idx = any (v_targets) and (total is not null or n_parts > 0)
-                        else total is not null and n_parts > 0 end),
-        violations as (
-            insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem, deviation)
-            select r.code, 'core.form_1pk_values',
-                   jsonb_build_object('year', year, 'territory_code', territory_code, 'section_code', r.params ->> 'section_code',
-                                      'row_no', case when r.params ->> 'kind' in ('rows_sum', 'row_le') then (r.params ->> 'target')::integer else idx end,
-                                      'col_no', case when r.params ->> 'kind' in ('rows_sum', 'row_le') then idx else (r.params ->> 'target')::integer end),
-                   jsonb_build_object('total', total, 'sum_parts', parts, 'rule', r.params ->> 'expression'),
-                   format('%s – итог %s, сумма слагаемых %s', r.params ->> 'expression', total, parts),
-                   total - parts
-              from checked
-             where case when r.params ->> 'kind' in ('rows_sum', 'cols_sum')
-                        then abs(total - parts) > meta.control_tolerance(total)
-                        else total > parts + meta.control_tolerance(total) end
-            returning 1)
-        select (select count(*) from checked), (select count(*) from violations) into v_checked, v_failed;
-        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, details)
-        values (v_run, r.code, case when v_checked = 0 then 'skipped' else meta.quality_status(v_failed, r.severity) end, v_checked, v_failed,
-                case when r.params ? 'exceptions' then jsonb_build_object('excluded', r.params -> 'exceptions') else '{}'::jsonb end);
-    end loop;
+    -- одно слагаемое – поля ввода. В версии без разметки «Х» (печатные формы 2014–2017) – только при заполненном
+    -- итоге и ненулевой сумме слагаемых, так как издатель ставит 0 в ячейки «Х».
+    -- Все правила проверяются вместе, idx – графа у соотношений строк и строка у соотношений граф
+    drop table if exists tmp_cr_rules;
+    create temp table tmp_cr_rules on commit drop as
+    select q.code as rule_code, q.severity, q.params, (q.params ->> 'version_id')::bigint as version_id,
+           q.params ->> 'section_code' as section_code, q.params ->> 'kind' as kind,
+           q.params ->> 'kind' in ('rows_sum', 'row_le') as is_rows, (q.params ->> 'target')::integer as target,
+           array(select (e ->> 'index')::integer from jsonb_array_elements(q.params -> 'exceptions') e) as excluded,
+           exists (select 1 from core.form_cells c
+                    where c.version_id = (q.params ->> 'version_id')::bigint and not c.is_input) as registry
+      from meta.quality_rules q
+     where q.check_type = 'control_ratio' and q.origin = 'form_caption' and q.is_enabled;
+
+    drop table if exists tmp_cr_pos;
+    create temp table tmp_cr_pos on commit drop as
+    select rule_code, version_id, section_code, is_rows, target as position, true as is_target from tmp_cr_rules
+    union
+    select cr.rule_code, cr.version_id, cr.section_code, cr.is_rows, p.part::integer, false
+      from tmp_cr_rules cr cross join lateral jsonb_array_elements_text(cr.params -> 'parts') p(part);
+    analyze tmp_cr_pos;
+
+    -- Строки итога реестра, где итог и хотя бы одно слагаемое – поля ввода (для версий с разметкой «Х»)
+    drop table if exists tmp_cr_idx;
+    create temp table tmp_cr_idx on commit drop as
+    select distinct t.rule_code, case when t.is_rows then tc.col_no else tc.row_no end as idx
+      from tmp_cr_pos t
+      join tmp_cr_rules cr on cr.rule_code = t.rule_code and cr.registry
+      join core.form_cells tc on tc.version_id = t.version_id and tc.section_code = t.section_code and tc.is_input
+                             and (case when t.is_rows then tc.row_no else tc.col_no end) = t.position
+     where t.is_target
+       and exists (select 1 from tmp_cr_pos pp
+                     join core.form_cells pc on pc.version_id = pp.version_id and pc.section_code = pp.section_code and pc.is_input
+                                            and (case when pp.is_rows then pc.row_no else pc.col_no end) = pp.position
+                    where pp.rule_code = t.rule_code and not pp.is_target
+                      and (case when pp.is_rows then pc.col_no else pc.row_no end)
+                          = (case when t.is_rows then tc.col_no else tc.row_no end));
+    create index on tmp_cr_idx (rule_code, idx);
+
+    -- Соединение по номеру строки или графы позволяет прочитать значения одним проходом
+    drop table if exists tmp_cr_grouped;
+    create temp table tmp_cr_grouped on commit drop as
+    with cells as (
+        select p.rule_code, p.is_target, f.year, f.territory_code, f.col_no as idx, f.value
+          from tmp_cr_pos p
+          join core.form_1pk_values f on f.version_id = p.version_id and f.section_code = p.section_code and f.row_no = p.position
+         where p.is_rows
+        union all
+        select p.rule_code, p.is_target, f.year, f.territory_code, f.row_no, f.value
+          from tmp_cr_pos p
+          join core.form_1pk_values f on f.version_id = p.version_id and f.section_code = p.section_code and f.col_no = p.position
+         where not p.is_rows)
+    select rule_code, year, territory_code, idx,
+           max(value) filter (where is_target) as total,
+           sum(value) filter (where not is_target) as parts,
+           count(*) filter (where not is_target) as n_parts
+      from cells
+     group by rule_code, year, territory_code, idx;
+
+    -- Проверяемые сочетания без граф, исключённых методистом
+    drop table if exists tmp_cr_checked;
+    create temp table tmp_cr_checked on commit drop as
+    select g.rule_code, g.year, g.territory_code, g.idx, coalesce(g.total, 0) as total, coalesce(g.parts, 0) as parts
+      from tmp_cr_grouped g
+      join tmp_cr_rules cr on cr.rule_code = g.rule_code
+     where g.idx <> all (cr.excluded)
+       and case when cr.registry
+                then (g.total is not null or g.n_parts > 0)
+                     and exists (select 1 from tmp_cr_idx i where i.rule_code = g.rule_code and i.idx = g.idx)
+                else g.total is not null and g.n_parts > 0 and g.parts <> 0 end;
+
+    insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem, deviation)
+    select c.rule_code, 'core.form_1pk_values',
+           jsonb_build_object('year', c.year, 'territory_code', c.territory_code, 'section_code', cr.section_code,
+                              'row_no', case when cr.is_rows then cr.target else c.idx end,
+                              'col_no', case when cr.is_rows then c.idx else cr.target end),
+           jsonb_build_object('total', c.total, 'sum_parts', c.parts, 'rule', cr.params ->> 'expression'),
+           format('%s – итог %s, сумма слагаемых %s', cr.params ->> 'expression', c.total, c.parts),
+           c.total - c.parts
+      from tmp_cr_checked c
+      join tmp_cr_rules cr on cr.rule_code = c.rule_code
+     where case when cr.kind in ('rows_sum', 'cols_sum')
+                then abs(c.total - c.parts) > meta.control_tolerance(c.total)
+                else c.total > c.parts + meta.control_tolerance(c.total) end;
+
+    insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, details)
+    select v_run, cr.rule_code,
+           case when coalesce(k.n, 0) = 0 then 'skipped' else meta.quality_status(coalesce(v.n, 0), cr.severity) end,
+           coalesce(k.n, 0), coalesce(v.n, 0),
+           case when cr.params ? 'exceptions' then jsonb_build_object('excluded', cr.params -> 'exceptions') else '{}'::jsonb end
+      from tmp_cr_rules cr
+      left join (select rule_code, count(*) as n from tmp_cr_checked group by rule_code) k on k.rule_code = cr.rule_code
+      left join (select rule_code, count(*) as n from tmp_q_viol group by rule_code) v on v.rule_code = cr.rule_code;
 
     -- Синхронизация карантина
     update tmp_q_viol set record_hash = md5(record_key::text);
@@ -810,6 +852,8 @@ revoke all on procedure meta.run_quality_checks(bigint, bigint) from public;
 -- Пересчёт идёт при изменении отпечатка исходных данных или при p_force
 create or replace procedure mart.refresh_pk(p_force boolean default false)
 language plpgsql
+security definer
+set search_path = pg_catalog, pg_temp
 as $$
 declare
     v_fingerprint text;
@@ -818,7 +862,9 @@ begin
                (select count(*) || ':' || coalesce(max(last_run_id), 0) from core.form_1pk_values),
                (select count(*) || ':' || coalesce(max(decision_at)::text, '') from meta.quarantine
                  where object_table = 'core.form_1pk_values' and status in ('corrected', 'rejected')),
-               (select count(*) from core.pk_indicator_cells),
+               (select md5(coalesce(string_agg(concat_ws(':', version_id, section_code, row_no, col_no, indicator_code, match_method),
+                                               ',' order by version_id, section_code, row_no, col_no), ''))
+                  from core.pk_indicator_cells),
                (select count(*) from core.form_submissions),
                (select md5(coalesce(string_agg(concat_ws(',', mart, group_code, item_code, program, item_name, unit, sort_order,
                                                          plus_codes::text, minus_codes::text, den_codes::text, scale),
@@ -839,7 +885,10 @@ begin
       left join (select distinct year, version_id from core.form_submissions) s on s.version_id = m.version_id
      group by i.code;
 
-    delete from mart.pk_panel;
+    -- Панель в миллионы строк быстрее собрать заново без индексов. SECURITY DEFINER нужен для truncate и индексов
+    truncate mart.pk_panel;
+    drop index if exists mart.pk_panel_indicator_idx;
+    alter table mart.pk_panel drop constraint if exists pk_panel_pkey;
     insert into mart.pk_panel (year, territory_code, indicator_code, value, value_state)
     with decisions as (
         select distinct on (year, territory_code, section_code, row_no, col_no)
@@ -853,11 +902,35 @@ begin
            case d.status when 'rejected' then null when 'corrected' then d.corrected_value else coalesce(f.value, 0) end,
            case when d.status is not null then d.status when f.value is null then 'blank' else 'reported' end
       from core.form_submissions s
-      join core.pk_indicator_cells m on m.version_id = s.version_id
+      join core.pk_indicator_cells m on m.version_id = s.version_id and m.match_method <> 'expert'
       left join core.form_1pk_values f on f.year = s.year and f.territory_code = s.territory_code
                                      and f.section_code = m.section_code and f.row_no = m.row_no and f.col_no = m.col_no
       left join decisions d on d.year = s.year and d.territory_code = s.territory_code
                            and d.section_code = m.section_code and d.row_no = m.row_no and d.col_no = m.col_no;
+    -- Экспертный показатель – сумма своих ячеек. Отклонённая методистом ячейка делает сумму неизвестной
+    with decisions as (
+        select distinct on (year, territory_code, section_code, row_no, col_no)
+               (record_key ->> 'year')::integer as year, record_key ->> 'territory_code' as territory_code,
+               record_key ->> 'section_code' as section_code, (record_key ->> 'row_no')::integer as row_no,
+               (record_key ->> 'col_no')::integer as col_no, status, corrected_value
+          from meta.quarantine
+         where object_table = 'core.form_1pk_values' and status in ('corrected', 'rejected')
+         order by year, territory_code, section_code, row_no, col_no, decision_at desc)
+    insert into mart.pk_panel (year, territory_code, indicator_code, value, value_state)
+    select s.year, s.territory_code, m.indicator_code,
+           case when bool_or(d.status = 'rejected') then null
+                else sum(case when d.status = 'corrected' then d.corrected_value else coalesce(f.value, 0) end) end,
+           case when bool_or(d.status = 'rejected') then 'rejected' when bool_or(d.status = 'corrected') then 'corrected'
+                when bool_or(f.value is not null) then 'reported' else 'blank' end
+      from core.form_submissions s
+      join core.pk_indicator_cells m on m.version_id = s.version_id and m.match_method = 'expert'
+      left join core.form_1pk_values f on f.year = s.year and f.territory_code = s.territory_code
+                                     and f.section_code = m.section_code and f.row_no = m.row_no and f.col_no = m.col_no
+      left join decisions d on d.year = s.year and d.territory_code = s.territory_code
+                           and d.section_code = m.section_code and d.row_no = m.row_no and d.col_no = m.col_no
+     group by s.year, s.territory_code, m.indicator_code;
+    alter table mart.pk_panel add constraint pk_panel_pkey primary key (year, territory_code, indicator_code);
+    create index pk_panel_indicator_idx on mart.pk_panel (indicator_code, territory_code);
 
     drop table if exists tmp_pk_measure;
     create temp table tmp_pk_measure on commit drop as
@@ -885,9 +958,13 @@ begin
          group by 1, 2, 3, 4, 5, 6)
     select d.mart, d.group_code, d.group_name, d.item_code, d.item_name, d.program, d.unit, d.sort_order, d.scale,
            cardinality(d.den_codes) as den_codes, s.year, s.territory_code,
-           case when s.n_plus = cardinality(d.plus_codes) and s.n_minus = cardinality(d.minus_codes) and s.known
+           -- Типы организаций до 2019 года включают филиалы, строк филиалов в бланке нет, поэтому сумма по имеющимся строкам
+           case when (s.n_plus = cardinality(d.plus_codes) or (d.item_code in ('n_orgs', 'orgs_total', 'orgs_dpo') and s.n_plus > 0))
+                     and s.n_minus = cardinality(d.minus_codes) and s.known
                 then s.s_plus - s.s_minus end as amount,
-           case when cardinality(d.den_codes) > 0 and s.n_den = cardinality(d.den_codes) and s.known_den then s.s_den end as denominator
+           case when cardinality(d.den_codes) > 0 and s.known_den
+                     and (s.n_den = cardinality(d.den_codes) or (d.item_code = 'trained_per_org' and s.n_den > 0))
+                then s.s_den end as denominator
       from mart.dim_pk_measure d
       join sums s using (mart, group_code, item_code, program);
 

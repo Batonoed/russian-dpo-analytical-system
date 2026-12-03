@@ -13,8 +13,10 @@ from psycopg.types.json import Jsonb
 from dpo_monitor import paths
 from dpo_monitor.settings import get_settings
 from dpo_monitor.db.pool import connection
-from dpo_monitor.etl.base import RunCancelled, RunContext, Source
+from dpo_monitor.etl.base import RunCancelled, RunContext, RunParamsError, Source
+from dpo_monitor.etl.failures import classify
 from dpo_monitor.etl.http import SourceUnavailable
+from dpo_monitor.etl.pk_catalog import catalog_outdated
 
 log = logging.getLogger("dpo_monitor.etl")
 INTERRUPTED = "Прервано остановкой системы"
@@ -119,7 +121,7 @@ class Runner:
 
     @staticmethod
     def refresh_ops() -> None:
-        """Операционные витрины после неуспешной загрузки, чтобы сбой сразу был виден на дашборде."""
+        """Операционные витрины (свежесть, статус загрузок) сразу после окончания загрузки."""
         try:
             with connection("etl") as conn:
                 conn.execute("call mart.refresh_ops()")
@@ -143,13 +145,15 @@ class Runner:
         """После обновления программы пересчитывает признаки вакансий (сменился словарь) или витрины (новые скрипты БД)."""
         from dpo_monitor.etl.vacancy_rules import RULES_VERSION
 
-        # Своды 1-ПК без разметки ячеек и справочника показателей дополняются по сохранённым архивам
+        # Своды 1-ПК без разметки ячеек и справочника показателей дополняются по сохранённым архивам,
+        # при смене правил сопоставления соответствие пересобирается
         try:
             with connection("etl") as conn:
                 incomplete = conn.execute(
                     """select count(*) as n from core.form_versions v
                         where not exists (select 1 from core.form_cells c where c.version_id = v.id)
                            or not exists (select 1 from core.pk_indicator_cells m where m.version_id = v.id)""").fetchone()["n"]
+                incomplete += catalog_outdated(conn)
             if incomplete:
                 log.info("Реестр ячеек и справочник показателей 1-ПК неполны (версий бланка %s), дополнение поставлено в очередь",
                          incomplete)
@@ -285,7 +289,8 @@ class Runner:
             log.exception("Сбой выполнения загрузки #%s", run_id)
             try:
                 with connection("etl") as conn:
-                    conn.execute("""update meta.load_runs set status = 'failed', error_message = 'Сбой исполнителя загрузок'
+                    conn.execute("""update meta.load_runs set status = 'failed', error_message = 'Сбой исполнителя загрузок',
+                                           error_kind = 'internal'
                                      where id = %s and status in ('queued', 'running')""", (run_id,))
             except Exception:  # noqa: BLE001
                 log.exception("Не удалось отметить загрузку #%s как неуспешную", run_id)
@@ -308,7 +313,7 @@ class Runner:
         with self._lock:
             self._active[run_id] = ctx
         ctx.info(f"Загрузка начата, источник {source.name}")
-        status, error = "success", None
+        status, error, kind = "success", None, None
         try:
             source.run(ctx)
             if ctx.stats.rejected:
@@ -318,13 +323,17 @@ class Runner:
             status, error = "cancelled", "Отменено пользователем"
             ctx.warning("Загрузка отменена, незавершённая запись данных откатана")
         except SourceUnavailable as exc:
-            status, error = "failed", str(exc)
+            status, error, kind = "failed", str(exc), exc.kind
+            ctx.log("ERROR", error)
+        except RunParamsError as exc:
+            status, error, kind = "failed", str(exc), "params"
             ctx.log("ERROR", error)
         except Exception as exc:  # noqa: BLE001
-            status, error = "failed", f"{type(exc).__name__} – {exc}"
+            status, error, kind = "failed", f"{type(exc).__name__} – {exc}", classify(exc)
             ctx.log("ERROR", f"{error}\n{traceback.format_exc(limit=8)}")
         finally:
             ctx.http.close()
+            ctx.progress.finish(complete=status in ("success", "partial"))
             with self._lock:
                 self._active.pop(run_id, None)
         s = ctx.stats
@@ -336,16 +345,16 @@ class Runner:
                           records_updated = %s, records_unchanged = %s, records_rejected = %s
                     where id = %s""",
                 (ctx.watermark_after, s.received, s.inserted, s.updated, s.unchanged, s.rejected, run_id))
-            conn.execute("update meta.load_runs set status = %s, error_message = %s where id = %s and status = 'running'",
-                         (status, error, run_id))
+            conn.execute("""update meta.load_runs set status = %s, error_message = %s, error_kind = %s
+                             where id = %s and status = 'running'""", (status, error, kind, run_id))
+        # Свежесть и статус на операционном дашборде – сразу, не дожидаясь проверок качества и витрин
+        self.refresh_ops()
         if status in ("success", "partial") or ctx.derived_changed:
             self._refresh_marts(ctx)
             if source.code == "trudvsem_vacancies" and get_settings().forecast.run_after_load:
                 self._run_forecast(ctx)
             if source.code == "rosstat_labour" and get_settings().labour_forecast.run_after_load:
                 self._run_labour_forecast(ctx)
-        else:
-            self.refresh_ops()
         status_title = {"success": "успешно", "partial": "с отклонениями", "failed": "ошибка", "cancelled": "отменена"}[status]
         ctx.info(f"Загрузка завершена ({status_title}), получено {s.received}, добавлено {s.inserted}, "
                  f"изменено {s.updated}, без изменений {s.unchanged}, отклонено {s.rejected}, запросов {ctx.http.requests}")

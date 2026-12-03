@@ -56,9 +56,27 @@ check("принудительная перезагрузка идемпотен�
       and r3["records_updated"] == 0 and r3["records_unchanged"] > 200_000, str({k: r3[k] for k in ("status", "records_inserted", "records_updated", "records_unchanged")}))
 check("перезагрузка использует ту же версию бланка", "совпадает с версией" in log3)
 
-r4 = run(eng, {"years": [1999]})
-check("несуществующий год — предупреждение, не ошибка", r4["status"] == "success"
-      and any("не найден" in l["message"] for l in r4["log"]))
+# Неверные параметры отклоняются сразу, отсутствующий на сайте свод завершает загрузку ошибкой
+def start(params):
+    return eng.post("/api/etl/sources/minobr_1pk/runs", json={"params": params})
+
+
+r = start({"years": [1999]})
+check("год до 2019 отклонён сразу", r.status_code == 422 and "2019" in r.json()["detail"], r.text)
+r = start({"yers": [2024]})
+check("неизвестный параметр отклонён", r.status_code == 422 and "yers" in r.json()["detail"], r.text)
+r = start({"years": ["2024"]})
+check("год не числом отклонён", r.status_code == 422, r.text)
+this_year = time.localtime().tm_year
+r4 = run(eng, {"years": [this_year]})
+check("свода нет на сайте – ошибка с перечнем доступных лет", r4["status"] == "failed"
+      and "на сайте Минобрнауки нет" in (r4["error_message"] or "") and "Доступны" in r4["error_message"], str(r4["error_message"]))
+
+years = eng.get("/api/etl/sources/minobr_1pk/years").json()
+check("годы сводов для вкладки «Источники»", years["min_year"] == 2019 and 2025 in [y["year"] for y in years["loaded"]]
+      and years["site_years"] and 2025 in years["site_years"], str(years)[:300])
+src = next(s for s in eng.get("/api/etl/sources").json() if s["code"] == "minobr_1pk")
+check("новый свод проверяется раз в месяц", src["schedule_cron"] == "0 6 1 * *", str(src["schedule_cron"]))
 
 print(f"\nИтого: {sum(results)}/{len(results)}")
 sys.exit(0 if all(results) else 1)

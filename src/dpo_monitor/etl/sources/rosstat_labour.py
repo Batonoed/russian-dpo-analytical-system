@@ -15,6 +15,7 @@ from openpyxl import load_workbook
 from dpo_monitor import paths
 from dpo_monitor.db.pool import connection
 from dpo_monitor.etl.base import RunContext, Source
+from dpo_monitor.etl.http import SourceUnavailable, not_a_file, problem_kind
 from dpo_monitor.etl.territories import TerritoryIndex
 
 PAGE_URL = "https://rosstat.gov.ru/labour_force"
@@ -23,6 +24,29 @@ CA_BUNDLE = "russian_trusted_ca.pem"
 HEADER_ROW = 5
 MONTHS = {"январ": 1, "феврал": 2, "март": 3, "апрел": 4, "май": 5, "мая": 5, "июн": 6, "июл": 7,
           "август": 8, "сентябр": 9, "октябр": 10, "ноябр": 11, "декабр": 12}
+
+
+MISSING_STATUSES = (404, 410)
+
+
+def file_key(name: str) -> str:
+    """Ключ имени книги без учёта «-» и «_» – Росстат переименовал trud_2_15-72.xlsx в trud-2_15-72.xlsx."""
+    return re.sub(r"[-_]", "", name.lower())
+
+
+def name_variants(file_name: str) -> list[str]:
+    """Имя из справочника и то же имя с другим разделителем после первого слова."""
+    match = re.match(r"([A-Za-z]+)([-_])(.+)", file_name)
+    if not match:
+        return [file_name]
+    other = "-" if match.group(2) == "_" else "_"
+    return [file_name, f"{match.group(1)}{other}{match.group(3)}"]
+
+
+def candidate_urls(file_name: str, links: dict[str, str]) -> list[str]:
+    """Сначала ссылка со страницы раздела, затем прямые адреса хранилища."""
+    urls = [links.get(file_key(file_name))] + [STORAGE_URL.format(file=name) for name in name_variants(file_name)]
+    return list(dict.fromkeys(url for url in urls if url))
 
 
 def parse_period(label) -> date | None:
@@ -90,12 +114,25 @@ class RosstatLabourSource(Source):
             by_file.setdefault(indicator["source_file"], []).append(indicator)
 
         links = self._page_links(ctx)
+        failed, kinds = [], set()
         for file_name, file_indicators in by_file.items():
-            self._load_file(ctx, file_name, file_indicators, links.get(file_name.lower()),
-                            force=bool(ctx.params.get("force")))
+            try:
+                self._load_file(ctx, file_name, file_indicators, candidate_urls(file_name, links),
+                                force=bool(ctx.params.get("force")))
+            except SourceUnavailable as exc:
+                # Книги независимы, недоступность одной не мешает загрузить другую
+                ctx.warning(str(exc))
+                failed.append(file_name)
+                kinds.add(exc.kind)
+        if failed:
+            with connection("etl") as conn:
+                latest = conn.execute("select max(period) as p from core.labour_values").fetchone()["p"]
+            have = f"Данные рынка труда в системе есть по {latest:%m.%Y}" if latest else "Данных рынка труда в системе нет"
+            raise SourceUnavailable(f"Не загружены книги {', '.join(failed)}, подробности в журнале выше. {have}. "
+                                    "Повторите загрузку позже", kind=kinds.pop() if len(kinds) == 1 else "unavailable")
 
     def _page_links(self, ctx: RunContext) -> dict[str, str]:
-        """Ссылки на книги со страницы раздела, имена файлов меняются."""
+        """Ссылки на книги со страницы раздела по ключу file_key, имена файлов меняются."""
         try:
             page = ctx.http.get(PAGE_URL)
         except Exception as exc:  # noqa: BLE001 – без страницы работают прямые ссылки
@@ -103,14 +140,35 @@ class RosstatLabourSource(Source):
             return {}
         links = {}
         for href in re.findall(r'href="([^"]+\.xlsx?)"', page.text):
-            name = href.rsplit("/", 1)[-1].lower()
-            links.setdefault(name, href if href.startswith("http") else "https://rosstat.gov.ru" + href)
+            links.setdefault(file_key(href.rsplit("/", 1)[-1]),
+                             href if href.startswith("http") else "https://rosstat.gov.ru" + href)
         return links
 
-    def _load_file(self, ctx: RunContext, file_name: str, indicators: list[dict], url: str | None, force: bool) -> None:
-        url = url or STORAGE_URL.format(file=file_name)
-        response = ctx.http.get(url)
-        content = response.content
+    def _download(self, ctx: RunContext, file_name: str, urls: list[str]) -> tuple[str, bytes]:
+        """Первый адрес, по которому есть файл. Ответ «нет такого файла» ведёт к следующему адресу,
+        остальные ошибки (недоступность сайта, заглушка вместо книги) прерывают загрузку книги."""
+        missing = []
+        for url in urls:
+            try:
+                response = ctx.http.get(url, expect_size=True)
+            except SourceUnavailable as exc:
+                if exc.status not in MISSING_STATUSES:
+                    raise
+                missing.append(url)
+                continue
+            problem = not_a_file(response, file_name)
+            if problem:
+                raise SourceUnavailable(f"{problem}. Повторите загрузку позже", kind=problem_kind(response))
+            actual = url.rsplit("/", 1)[-1]
+            if actual.lower() != file_name.lower():
+                ctx.info(f"{file_name} – на сайте книга называется {actual}")
+            return url, response.content
+        raise SourceUnavailable(f"{file_name} – книги нет на сайте Росстата, адреса {', '.join(missing)} отвечают "
+                                f"HTTP 404. Росстат мог убрать или переименовать книгу, страница раздела {PAGE_URL}",
+                                status=404)
+
+    def _load_file(self, ctx: RunContext, file_name: str, indicators: list[dict], urls: list[str], force: bool) -> None:
+        url, content = self._download(ctx, file_name, urls)
         sha = hashlib.sha256(content).hexdigest()
         ctx.info(f"{file_name} – скачан, {len(content) / 1_048_576:.1f} МБ, SHA-256 {sha[:12]}…")
 
