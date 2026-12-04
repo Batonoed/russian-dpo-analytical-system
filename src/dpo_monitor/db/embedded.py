@@ -116,11 +116,21 @@ class EmbeddedPostgres:
         source_id = f"{source}|{(source / 'bin' / f'postgres{EXE}').stat().st_size}"
         if marker.exists() and marker.read_text(encoding="utf-8") == source_id:
             return
+        if (self.install_dir / "bin" / f"postgres{EXE}").exists() and self.is_running():
+            # Файлы запущенного сервера заблокированы Windows. Удаление оборвалось бы на середине и оставило
+            # установку без pg_ctl. Сервер продолжает работать на прежних бинарниках, замена – при следующем запуске
+            log.warning("PostgreSQL уже запущен, бинарники в %s не заменяются", self.install_dir)
+            return
         log.info("Копирование бинарников PostgreSQL в %s", self.install_dir)
+        # Новая копия собирается рядом и подменяет прежнюю, так сбой копирования не портит рабочую установку
+        staging = self.install_dir.with_name(self.install_dir.name + ".new")
+        if staging.exists():
+            shutil.rmtree(staging)
+        shutil.copytree(source, staging, ignore=shutil.ignore_patterns("include", "doc", "man"))
+        (staging / ".source").write_text(source_id, encoding="utf-8")
         if self.install_dir.exists():
             shutil.rmtree(self.install_dir)
-        shutil.copytree(source, self.install_dir, ignore=shutil.ignore_patterns("include", "doc", "man"))
-        marker.write_text(source_id, encoding="utf-8")
+        staging.replace(self.install_dir)
 
     def init_cluster(self) -> None:
         if (self.data_dir / "PG_VERSION").exists():
@@ -135,6 +145,8 @@ class EmbeddedPostgres:
             pwfile.unlink(missing_ok=True)
 
     def is_running(self) -> bool:
+        if not Path(self._bin("pg_ctl")).exists():
+            return False
         return self._run([self._bin("pg_ctl"), "-D", str(self.data_dir), "status"], check=False).returncode == 0
 
     def start(self) -> int:
