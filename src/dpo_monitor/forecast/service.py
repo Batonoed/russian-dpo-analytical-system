@@ -131,7 +131,7 @@ def _calculate(run_id: int, cfg, say) -> dict:
 
     context = Context(calendar=calendar_frame(calendar_rows, start.date(), (last_actual + pd.Timedelta(days=horizon)).date()),
                       key_rate=daily_key_rate(rate_rows, start.date(), (last_actual + pd.Timedelta(days=horizon)).date()))
-    models = build_models(cfg.windows)
+    models = build_models(cfg.windows, cfg.gbm_target_cap)
     say(f"Рядов {len(series)} (РФ, округа, субъекты ≥ {cfg.min_daily_mean:g} в день), последний фактический день "
         f"{last_actual.date()}, точек отсчёта {len(origins)}, горизонт {horizon} дн.")
 

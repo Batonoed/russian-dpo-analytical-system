@@ -77,6 +77,21 @@ def test_sarimax_sparse_series_stays_plausible():
     assert forecast.max() <= max(3 * y.iloc[-84:].max(), 10.0) and forecast.min() >= 0
 
 
+def test_gbm_spike_in_one_series_does_not_inflate_others():
+    """Массовая публикация в малом ряду не завышает прогноз остальных рядов (ограничение цели бустинга)."""
+    series, context = synthetic()
+    small = series["50"].copy()
+    small.loc["2026-06-11":"2026-06-15"] = [300.0, 650.0, 370.0, 240.0, 260.0]
+    spiked = {**series, "50": small}
+    origin = pd.Timestamp("2026-08-01")
+    future = pd.date_range(origin + pd.Timedelta(days=1), periods=H)
+    actual = series["RU"].reindex(future).sum()
+    capped = GradientBoosting(window_days=140).predict(truncate(spiked, origin), origin, H, context)["RU"].sum()
+    uncapped = GradientBoosting(window_days=140, target_cap=None).predict(truncate(spiked, origin), origin, H, context)["RU"].sum()
+    assert abs(capped / actual - 1) < 0.2
+    assert abs(capped / actual - 1) < abs(uncapped / actual - 1)
+
+
 def test_backtest_and_metrics():
     series, context = synthetic()
     last = pd.Timestamp(END)

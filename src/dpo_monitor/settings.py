@@ -42,6 +42,8 @@ class ForecastSettings(BaseModel):
     min_history_days: int = 84
     interval_coverage: float = 0.8
     windows: dict[str, int] = {"seasonal_naive": 28, "sarimax": 84, "gbm": 140}
+    # верхняя граница нормированной цели бустинга (доля среднего уровня ряда за 28 дней), пусто – без ограничения
+    gbm_target_cap: float | None = 3.0
     # поправка на смещение выжившего, по умолчанию выключена (усиливает шум старых дней)
     use_adjusted_history: bool = False
     run_after_load: bool = True

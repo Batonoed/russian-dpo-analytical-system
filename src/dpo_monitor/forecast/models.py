@@ -73,6 +73,12 @@ class GradientBoosting:
 
     Строка обучения – ряд, точка отсчёта a и горизонт h. Признаки берутся до a и по календарю дня a+h,
     цель нормируется на средний уровень ряда за 28 дней до a.
+
+    Нормированная цель в обучении ограничивается сверху target_cap. Массовая публикация вакансий одним
+    работодателем (Волгоградская область, 11–15.06.2026, до 655 ДПО-вакансий в день при обычных единицах)
+    давала цель в сотни раз выше уровня ряда. Пуассоновские потери подстраивались под такие точки и завышали
+    прогноз всех рядов в 1,5–2,5 раза (WAPE 0,961 против 0,389 с ограничением). В обычном ряду день
+    не превышает 2,4 среднего за 28 дней, поэтому порог 3 срезает только аномалии.
     """
 
     code = "gbm"
@@ -81,9 +87,10 @@ class GradientBoosting:
     FEATURES = ["h", "mean7", "dow_mean28", "last_same_dow",
                 "dow", "is_workday", "is_shortened", "after_break", "break_len"]
 
-    def __init__(self, window_days: int = 140, random_state: int = 0) -> None:
+    def __init__(self, window_days: int = 140, random_state: int = 0, target_cap: float | None = 3.0) -> None:
         self.window_days = window_days
         self.random_state = random_state
+        self.target_cap = target_cap
 
     def _rows(self, history, anchors, horizon, context, targets: bool) -> pd.DataFrame:
         records = []
@@ -129,7 +136,8 @@ class GradientBoosting:
             return SeasonalNaive().predict(history, origin, horizon, context)
         model = HistGradientBoostingRegressor(max_iter=300, learning_rate=0.05, max_leaf_nodes=15, min_samples_leaf=40,
                                               loss="poisson", random_state=self.random_state)
-        model.fit(train[self.FEATURES], train["y"])
+        target = train["y"] if self.target_cap is None else train["y"].clip(upper=self.target_cap)
+        model.fit(train[self.FEATURES], target)
         test["yhat"] = np.clip(model.predict(test[self.FEATURES]), 0, None) * test["scale"]
         result = {}
         for name in history:
@@ -138,6 +146,6 @@ class GradientBoosting:
         return result
 
 
-def build_models(windows: dict[str, int]) -> list:
+def build_models(windows: dict[str, int], gbm_target_cap: float | None = 3.0) -> list:
     return [SeasonalNaive(windows.get("seasonal_naive", 28)), Sarimax(windows.get("sarimax", 84)),
-            GradientBoosting(windows.get("gbm", 140))]
+            GradientBoosting(windows.get("gbm", 140), target_cap=gbm_target_cap)]
