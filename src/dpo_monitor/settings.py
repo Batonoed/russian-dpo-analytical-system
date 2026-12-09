@@ -74,6 +74,14 @@ class LoadRetrySettings(BaseModel):
     max_retries: int = 3
 
 
+class StorageSettings(BaseModel):
+    """Хранение. Устаревшие версии вакансий в stg удаляются, исходные файлы остаются в raw."""
+    # Сколько дней хранить в stg версии вакансий, заменённые более новыми
+    stg_superseded_days: int = 14
+    # Предупреждение на операционном дашборде, если на диске рабочего каталога свободно меньше, ГБ
+    min_free_gb: float = 5.0
+
+
 class YamlSource(PydanticBaseSettingsSource):
     def get_field_value(self, field, field_name):  # pragma: no cover - не используется
         return None, field_name, False
@@ -96,6 +104,7 @@ class Settings(BaseSettings):
     labour_forecast: LabourForecastSettings = LabourForecastSettings()
     collector: CollectorSettings = CollectorSettings()
     load_retry: LoadRetrySettings = LoadRetrySettings()
+    storage: StorageSettings = StorageSettings()
 
     @classmethod
     def settings_customise_sources(cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings):

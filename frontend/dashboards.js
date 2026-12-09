@@ -62,6 +62,8 @@ export const SubjectDashboardTab = {
       const facts = d.weekly.map(w => [w.week_start, w.dpo_vacancies]);
       const series = [
         { name: 'ДПО-вакансии за неделю', type: 'bar', data: facts, itemStyle: { color: c.accent }, barMaxWidth: 26 },
+        { name: 'из них переразмещения', type: 'line', symbol: 'none', data: d.weekly.map(w => [w.week_start, w.dpo_reposts]),
+          lineStyle: { width: 1.5, type: 'dashed', color: c.accent }, itemStyle: { color: c.accent } },
         { name: 'Профобучение и допуски', type: 'bar', data: d.weekly.map(w => [w.week_start, w.training_vacancies]),
           itemStyle: { color: '#8e44ad', opacity: 0.75 }, barMaxWidth: 26 },
         { name: 'Доля ДПО, %', type: 'line', yAxisIndex: 1, symbol: 'none', data: d.weekly.map(w => [w.week_start, w.dpo_share === null ? null : w.dpo_share * 100]),
@@ -259,6 +261,7 @@ export const SubjectDashboardTab = {
             <div class="kpi-title">ДПО-вакансии за неделю</div>
             <div class="kpi-value">{{ num(data.kpi.dpo_week) }}</div>
             <div class="kpi-sub"><span class="delta" :class="deltaClass(data.kpi.dpo_week_change)">{{ change(data.kpi.dpo_week_change) }}</span> к прошлой неделе</div>
+            <div class="kpi-sub muted" v-if="data.kpi.dpo_week">из них переразмещено {{ percent(data.kpi.dpo_week_reposts / data.kpi.dpo_week) }}</div>
             <div class="kpi-sub muted">{{ formatDate(data.kpi.week_start) }} – {{ formatDate(data.kpi.week_end) }}</div>
           </div>
           <div class="kpi-card">
@@ -715,7 +718,8 @@ export const OpsDashboardTab = {
           <div class="kpi-card"><div class="kpi-title">Пересчёт витрин</div><div class="kpi-value">{{ totals.lastRefresh ? num(totals.lastRefresh.duration_ms / 1000, 1) + ' с' : '–' }}</div>
             <div class="kpi-sub muted">{{ totals.lastRefresh ? formatDateTime(totals.lastRefresh.finished_at) : 'не выполнялся' }}</div></div>
           <div class="kpi-card"><div class="kpi-title">Объём данных</div><div class="kpi-value">{{ bytes(data.storage.db_bytes) }}</div>
-            <div class="kpi-sub muted">база, ещё {{ bytes(data.storage.files.bytes) }} в файлах ({{ num(data.storage.files.count) }})</div></div>
+            <div class="kpi-sub muted">база, ещё {{ bytes(data.storage.files.bytes) }} в файлах ({{ num(data.storage.files.count) }})</div>
+            <div class="kpi-sub muted" v-if="data.storage.disk_free != null">свободно на диске {{ bytes(data.storage.disk_free) }}</div></div>
         </div>
 
         <h3>Источники</h3>
@@ -815,7 +819,7 @@ export const OpsDashboardTab = {
                 <thead><tr><th>№</th><th>Источник</th><th>Итог</th><th>Время</th><th>Причина</th></tr></thead>
                 <tbody>
                   <tr v-for="p in data.problems" :key="p.id">
-                    <td>{{ p.id }}</td><td>{{ p.source_name }}</td><td><StatusBadge :status="p.status" /></td>
+                    <td>{{ p.id }}</td><td>{{ p.source_name }}</td><td><StatusBadge :status="p.status" :message="p.error_message" /></td>
                     <td class="nowrap">{{ formatDateTime(p.finished_at || p.queued_at) }}</td>
                     <td class="details">{{ p.error_message || (p.records_rejected ? 'отклонено записей ' + p.records_rejected : '') }}</td>
                   </tr>

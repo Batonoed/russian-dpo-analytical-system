@@ -103,7 +103,8 @@ export const QualityTab = {
           <thead><tr><th>Правило</th><th>Тип</th><th>Результат</th><th>Проверено</th><th>Нарушений</th><th>Значение</th><th>В карантине</th><th>Проверено в</th><th></th></tr></thead>
           <tbody>
             <tr v-for="r in shown" :key="r.code" class="clickable" :class="{ disabled: !r.is_enabled, selected: selected && selected.code === r.code }" @click="open(r)">
-              <td><div>{{ r.name }}</div><div class="hint">{{ r.code }}</div></td>
+              <td><div>{{ r.name }}</div><div class="hint">{{ r.code }}</div>
+                <div class="hint text-warning" v-if="r.suspicion_text">⚠ {{ r.suspicion_text }}</div></td>
               <td class="nowrap">{{ CHECK_TYPES[r.check_type] }}</td>
               <td><Badge :map="RESULT" :value="r.last_status" /></td>
               <td>{{ num(r.checked_count) }}</td><td :class="{ 'text-danger': r.failed_count }">{{ num(r.failed_count) }}</td>
@@ -320,7 +321,8 @@ export const QuarantineTab = {
             <tbody>
               <tr v-for="g in groups" :key="g.rule_code + g.cause" class="clickable"
                   :class="{ selected: group && group.rule_code === g.rule_code && group.cause === g.cause }" @click="openGroup(g)">
-                <td><div>{{ g.rule_name }}</div><div class="hint">{{ CHECK_TYPES[g.check_type] }}</div></td>
+                <td><div>{{ g.rule_name }}</div><div class="hint">{{ CHECK_TYPES[g.check_type] }}</div>
+                  <div class="hint text-warning" v-if="g.suspicion_text">⚠ {{ g.suspicion_text }}</div></td>
                 <td><div>{{ causeText(g) }}</div>
                   <div class="hint details" v-if="g.index != null">{{ g.cause_label }}</div>
                   <div class="hint" v-else-if="g.cause.startsWith('employer:') && g.cause !== 'employer:?'">ИНН {{ g.cause.slice(9) }}</div></td>

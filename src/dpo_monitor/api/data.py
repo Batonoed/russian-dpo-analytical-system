@@ -15,6 +15,7 @@ from starlette.background import BackgroundTask
 
 from dpo_monitor.api.deps import CurrentUser, audit, require_role
 from dpo_monitor.db.pool import connection
+from dpo_monitor.safe_export import SafeCsvWriter, xlsx_cell
 
 router = APIRouter(prefix="/api/data", tags=["data"])
 data_roles = require_role("engineer", "analyst")
@@ -29,7 +30,7 @@ HIDDEN_COLUMNS = {("raw", "api_payloads", "body")}  # крупные тела о
 def _tables(conn) -> list[dict]:
     return conn.execute(
         """select n.nspname as schema, c.relname as name, obj_description(c.oid, 'pg_class') as description,
-                  greatest(c.reltuples, 0)::bigint as estimated_rows, c.relkind = 'v' or c.relkind = 'm' as is_view
+                  case when c.reltuples >= 0 and c.relkind in ('r', 'm', 'p') then c.reltuples::bigint end as estimated_rows, c.relkind = 'v' or c.relkind = 'm' as is_view
              from pg_class c join pg_namespace n on n.oid = c.relnamespace
             where n.nspname = any(%s) and c.relkind in ('r', 'v', 'm', 'p')
               and has_table_privilege(c.oid, 'SELECT')
@@ -128,7 +129,7 @@ def export_table(full_name: str, request: Request, fmt: str = Query("csv", patte
     if fmt == "csv":
         def generate():
             buffer = io.StringIO()
-            writer = csv.writer(buffer, delimiter=";")
+            writer = SafeCsvWriter(csv.writer(buffer, delimiter=";"))
             buffer.write("﻿")  # метка UTF-8 для Excel
             writer.writerow(names)
             with connection(user.role) as conn, conn.cursor(name="export") as cursor:
@@ -163,7 +164,7 @@ def export_table(full_name: str, request: Request, fmt: str = Query("csv", patte
                 if isinstance(value, datetime) and value.tzinfo:
                     # Excel не хранит часовой пояс
                     value = value.astimezone().replace(tzinfo=None)
-                values.append(value)
+                values.append(xlsx_cell(sheet, value))
             sheet.append(values)
             written += 1
     tmp = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)

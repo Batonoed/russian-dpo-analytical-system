@@ -93,6 +93,20 @@ def _db_error(exc: psycopg.Error) -> HTTPException:
     return HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Ошибка базы данных")
 
 
+def suspicion_text(reason: str | None, missing: list[int] | None, version: int | None, share) -> str | None:
+    """Пояснение к подозрению на ошибку правила (meta.rule_suspicions)."""
+    if reason == "caption_gap" and missing:
+        parts = ", ".join(str(n) for n in missing)
+        if len(missing) == 1:
+            return (f"В редакции бланка №{version} то же соотношение включает слагаемое {parts}, оно есть и в этой "
+                    "редакции. Вероятно, подпись бланка неполная")
+        return (f"В редакции бланка №{version} то же соотношение включает слагаемые {parts}, они есть и в этой "
+                "редакции. Вероятно, подпись бланка неполная")
+    if reason == "high_failure" and share is not None:
+        return f"Нарушено в {round(float(share) * 100)} % проверок. Вероятно, ошибка правила, а не данных"
+    return None
+
+
 @router.get("/rules")
 def list_rules(check_type: str | None = None, origin: str | None = None, user: CurrentUser = Depends(readers)) -> list[dict]:
     role = user.role
@@ -105,12 +119,15 @@ def list_rules(check_type: str | None = None, origin: str | None = None, user: C
         args.append(origin)
     clause = ("where " + " and ".join(where)) if where else ""
     with connection(role) as conn:
-        return conn.execute(
+        rules = conn.execute(
             f"""select q.code, q.name, q.check_type, q.target_object, q.description, q.severity, q.origin, q.params,
                        q.creates_quarantine, q.is_enabled,
                        r.status as last_status, r.checked_count, r.failed_count, r.measured_value, r.details, r.checked_at,
-                       (select count(*) from meta.quarantine z where z.rule_code = q.code and z.status in ('new', 'in_review')) as open_quarantine
+                       (select count(*) from meta.quarantine z where z.rule_code = q.code and z.status in ('new', 'in_review')) as open_quarantine,
+                       s.reason as suspicion, s.missing as suspicion_missing, s.reference_version as suspicion_version,
+                       s.failure_share as suspicion_share
                   from meta.quality_rules q
+                  left join meta.rule_suspicions s on s.rule_code = q.code
                   left join lateral (select * from meta.quality_results x where x.rule_code = q.code
                                       order by x.checked_at desc, x.id desc limit 1) r on true
                   {clause}
@@ -118,6 +135,10 @@ def list_rules(check_type: str | None = None, origin: str | None = None, user: C
                           case r.status when 'failed' then 0 when 'warning' then 1 when 'passed' then 2 else 3 end, q.code""",
             args,
         ).fetchall()
+    for rule in rules:
+        rule["suspicion_text"] = suspicion_text(rule["suspicion"], rule.pop("suspicion_missing"),
+                                                rule.pop("suspicion_version"), rule.pop("suspicion_share"))
+    return rules
 
 
 @router.patch("/rules/{code}")
@@ -341,13 +362,18 @@ def quarantine_groups(state: str = Query("open", alias="status"), limit: int = Q
                        count(distinct record_key ->> 'territory_code') as territories,
                        min((record_key ->> 'year')::integer) as year_min, max((record_key ->> 'year')::integer) as year_max,
                        max(abs(deviation)) as max_deviation, max(created_at) as last_created,
-                       (array_agg(problem order by id))[1] as sample
+                       (array_agg(problem order by id))[1] as sample,
+                       (select jsonb_build_object('reason', s.reason, 'missing', s.missing, 'version', s.reference_version,
+                                                  'share', s.failure_share)
+                          from meta.rule_suspicions s where s.rule_code = base.rule_code) as suspicion
                   from base where cause is not null
                  group by rule_code, cause
                 having count(*) filter (where status in ('new', 'in_review')) > 0
                  order by count(*) filter (where status in ('new', 'in_review')) desc, count(*) desc
                  limit %s""", (limit,)).fetchall()
     for group in groups:
+        found = group.pop("suspicion") or {}
+        group["suspicion_text"] = suspicion_text(found.get("reason"), found.get("missing"), found.get("version"), found.get("share"))
         kind, _, value = group["cause"].partition(":")
         group["can_exclude"] = group["origin"] == "form_caption" and group["check_type"] == "control_ratio" and kind in ("col", "row")
         group["unit"] = UNITS.get(group["kind"] or "")

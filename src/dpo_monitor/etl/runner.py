@@ -245,9 +245,13 @@ class Runner:
     def recover_interrupted(self) -> None:
         """Прерванные остановкой загрузки отмечаются отменёнными (не сбой источника), недописанные файлы удаляются."""
         with connection("etl") as conn:
+            # Окончание – последняя запись журнала загрузки, а не момент нового запуска программы
             rows = conn.execute(
-                """update meta.load_runs set status = 'cancelled', error_message = %s
-                    where status in ('queued', 'running') returning id""", (INTERRUPTED,)).fetchall()
+                """update meta.load_runs r set status = 'cancelled', error_message = %s,
+                          finished_at = coalesce(greatest(r.started_at,
+                                                          (select max(l.logged_at) from meta.run_log l where l.run_id = r.id)),
+                                                 now())
+                    where r.status in ('queued', 'running') returning r.id""", (INTERRUPTED,)).fetchall()
         if rows:
             log.warning("Прерванные остановкой системы загрузки отмечены отменёнными (%s)", [r["id"] for r in rows])
             self.refresh_ops()
@@ -338,13 +342,15 @@ class Runner:
                 self._active.pop(run_id, None)
         s = ctx.stats
         with connection("etl") as conn:
+            conn.execute("update meta.load_runs set watermark_after = coalesce(%s, watermark_before) where id = %s",
+                         (ctx.watermark_after, run_id))
+            # У неудачной загрузки частями в памяти есть и откаченная часть, в журнале уже верные числа
+            if status in ("success", "partial") or not ctx.checkpointed:
+                conn.execute(
+                    """update meta.load_runs set records_received = %s, records_inserted = %s, records_updated = %s,
+                              records_unchanged = %s, records_rejected = %s where id = %s""",
+                    (s.received, s.inserted, s.updated, s.unchanged, s.rejected, run_id))
             # Состояние не меняется, если пользователь уже отменил запуск
-            conn.execute(
-                """update meta.load_runs
-                      set watermark_after = coalesce(%s, watermark_before), records_received = %s, records_inserted = %s,
-                          records_updated = %s, records_unchanged = %s, records_rejected = %s
-                    where id = %s""",
-                (ctx.watermark_after, s.received, s.inserted, s.updated, s.unchanged, s.rejected, run_id))
             conn.execute("""update meta.load_runs set status = %s, error_message = %s, error_kind = %s
                              where id = %s and status = 'running'""", (status, error, kind, run_id))
         # Свежесть и статус на операционном дашборде – сразу, не дожидаясь проверок качества и витрин

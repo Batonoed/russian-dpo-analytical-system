@@ -141,9 +141,17 @@ def latest(target: str = VACANCIES, territory: str = "RU", history_days: int = Q
             """select model_code, origin_day, day, actual, yhat from mart.forecast_backtest
                 where forecast_run_id = %s and territory_code = %s order by model_code, origin_day, day""",
             (run["id"], territory)).fetchall()
+        # Фактическое покрытие интервала: доля дней последних 90, попавших в интервал прогноза, сделанного до них
+        interval_check = None
+        if run["frequency"] == "day":
+            interval_check = conn.execute(
+                """select count(*) as days, count(direction) as outside,
+                          round(1 - count(direction)::numeric / nullif(count(*), 0), 3)::float8 as coverage
+                     from mart.demand_anomalies where territory_code = %s""", (territory,)).fetchone()
     selected = next((v["model_code"] for v in values if v["is_selected"]), run["selected_model"])
     baseline = "naive" if run["frequency"] == "month" else "seasonal_naive"
     return {"run": run, "last_attempt": last_attempt, "models": models, "targets": targets, "target": current_target,
             "collection_start_day": state["collection_start_day"] if state else None,
             "baseline_model": baseline, "territories": territories, "territory": territory,
-            "selected_model": selected, "actual": actual, "forecast": values, "metrics": metrics, "backtest": backtest}
+            "selected_model": selected, "actual": actual, "forecast": values, "metrics": metrics, "backtest": backtest,
+            "interval_check": interval_check}

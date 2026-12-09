@@ -8,6 +8,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from dpo_monitor.safe_export import neutralize_formulas
+
 HEAD_FILL = PatternFill("solid", fgColor="DDE6F3")
 TITLE_FONT = Font(bold=True, size=14)
 HEAD_FONT = Font(bold=True)
@@ -66,6 +68,7 @@ def build(data: dict) -> bytes:
     _coverage(book, data)
     _rating(book, data)
     buffer = io.BytesIO()
+    neutralize_formulas(book)
     book.save(buffer)
     return buffer.getvalue()
 

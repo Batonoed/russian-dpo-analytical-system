@@ -123,6 +123,7 @@ td.details { font-family: Consolas, monospace; font-size: 12px; max-width: 360px
 /* Конвейер */
 code { font-family: Consolas, monospace; font-size: 13px; }
 .text-danger { color: var(--danger); }
+.text-warning { color: #b7791f; }
 tr.disabled td { opacity: .55; }
 tr.clickable { cursor: pointer; }
 tr.clickable:hover td, tr.selected td { background: var(--bg); }

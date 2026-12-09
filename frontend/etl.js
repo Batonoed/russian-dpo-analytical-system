@@ -46,10 +46,17 @@ export function usePolling(fn, ms) {
   onUnmounted(() => clearInterval(timer));
 }
 
+// Загрузка, прерванная остановкой программы, хранится как отменённая с этим сообщением
+export const INTERRUPTED = 'Прервано остановкой системы';
+
 export const StatusBadge = {
-  props: ['status'],
-  template: `<span v-if="status" class="status" :class="STATUS[status]?.cls">{{ STATUS[status]?.title || status }}</span><span v-else class="muted">–</span>`,
-  setup() { return { STATUS }; },
+  props: ['status', 'message'],
+  template: `<span v-if="status" class="status" :class="STATUS[status]?.cls">{{ title }}</span><span v-else class="muted">–</span>`,
+  setup(props) {
+    const title = computed(() => (props.status === 'cancelled' && props.message === INTERRUPTED
+      ? 'Прервана' : STATUS[props.status]?.title || props.status));
+    return { STATUS, title };
+  },
 };
 
 // Источники
@@ -322,7 +329,7 @@ export const PipelineTab = {
             <tr v-for="r in runs" :key="r.id" class="clickable" :class="{ selected: selected && selected.id === r.id }" @click="open(r)">
               <td>{{ r.id }}</td><td>{{ r.source_name }}</td>
               <td class="nowrap">{{ TRIGGER[r.trigger_type] }}<div class="hint" v-if="r.requested_by">{{ r.requested_by }}</div></td>
-              <td><StatusBadge :status="r.status" /><div class="hint" v-if="r.error_title">{{ r.error_title }}</div></td>
+              <td><StatusBadge :status="r.status" :message="r.error_message" /><div class="hint" v-if="r.error_title">{{ r.error_title }}</div></td>
               <td class="nowrap">{{ formatDateTime(r.started_at || r.queued_at) }}</td>
               <td class="nowrap">{{ formatDuration(r.duration_sec) }}</td>
               <td class="nowrap">{{ formatSpeed(r.speed_bps) }}</td>
@@ -342,7 +349,7 @@ export const PipelineTab = {
           </div>
         </div>
         <dl class="props">
-          <dt>Статус</dt><dd><StatusBadge :status="selected.status" /></dd>
+          <dt>Статус</dt><dd><StatusBadge :status="selected.status" :message="selected.error_message" /></dd>
           <dt>Метка до / после</dt><dd>{{ selected.watermark_before || '–' }} → {{ selected.watermark_after || '–' }}</dd>
           <dt>Без изменений</dt><dd>{{ selected.records_unchanged }}</dd>
           <dt v-if="Object.keys(selected.params).length">Параметры</dt><dd v-if="Object.keys(selected.params).length"><code>{{ JSON.stringify(selected.params) }}</code></dd>

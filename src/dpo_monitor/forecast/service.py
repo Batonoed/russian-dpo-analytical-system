@@ -14,7 +14,7 @@ import pandas as pd
 from psycopg.types.json import Jsonb
 
 from dpo_monitor.db.pool import connection
-from dpo_monitor.forecast.evaluation import (backtest_origins, bucket_of, metrics, residual_quantiles, run_backtest,
+from dpo_monitor.forecast.evaluation import (backtest_origins, interval, metrics, relative_error_quantiles, run_backtest,
                                              weekly_metrics)
 from dpo_monitor.forecast.features import calendar_frame, daily_key_rate
 from dpo_monitor.forecast.models import Context, build_models, future_index
@@ -149,7 +149,7 @@ def _calculate(run_id: int, cfg, say) -> dict:
     selected_model = total["wape"].dropna().idxmin()
     # Недельные суммы – единица, в которой аналитик читает прогноз
     weekly = weekly_metrics(backtest)
-    quantiles = residual_quantiles(backtest, cfg.interval_coverage)
+    quantiles = relative_error_quantiles(backtest, cfg.interval_coverage)
 
     say("Финальное обучение на всей истории")
     future = future_index(last_actual, horizon)
@@ -179,9 +179,9 @@ def _calculate(run_id: int, cfg, say) -> dict:
                 for name, values in by_series.items():
                     chosen = best_by_series.get(name, selected_model) == model_code
                     for h, (day, yhat) in enumerate(zip(future, values), 1):
-                        low, high = quantiles.get((model_code, name, bucket_of(h)), (0.0, 0.0))
+                        low, high = interval(float(yhat), quantiles.get((model_code, name), (0.0, 0.0)))
                         copy.write_row((run_id, model_code, name, day.date(), h, round(float(yhat), 4),
-                                        round(max(0.0, float(yhat) + low), 4), round(max(0.0, float(yhat) + high), 4), chosen))
+                                        round(low, 4), round(high, 4), chosen))
         conn.execute(
             """update meta.forecast_runs set status = 'success', finished_at = now(), last_actual_day = %s, series_count = %s,
                       selected_model = %s, message = %s where id = %s""",

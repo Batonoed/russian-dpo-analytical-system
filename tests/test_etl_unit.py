@@ -535,3 +535,25 @@ def test_failure_kind_of_old_runs():
     assert kind_of(old("Сбой исполнителя загрузок")) == "internal"
     assert kind_of({"status": "failed", "error_kind": "params", "error_message": "missing"}) == "params"
     assert kind_of({"status": "success", "error_kind": None, "error_message": None}) is None
+
+
+def test_checkpoint_saves_counters_in_data_transaction():
+    """Счётчики загрузки частями пишутся тем же соединением, что и данные, – откат части откатывает и их."""
+    from dpo_monitor.etl.base import RunContext
+
+    class Conn:
+        def __init__(self):
+            self.calls = []
+
+        def execute(self, query, args=None):
+            self.calls.append((" ".join(query.split()), args))
+
+    ctx = RunContext(run_id=7, source_code="trudvsem_vacancies", params={})
+    ctx.stats.received, ctx.stats.inserted, ctx.stats.updated, ctx.stats.unchanged = 100, 60, 30, 10
+    conn = Conn()
+    assert not ctx.checkpointed
+    ctx.checkpoint(conn)
+    assert ctx.checkpointed
+    (query, args), = conn.calls
+    assert query.startswith("update meta.load_runs set records_received")
+    assert args == (100, 60, 30, 10, 0, 7)

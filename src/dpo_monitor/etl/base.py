@@ -177,6 +177,8 @@ class RunContext:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     # Загрузчик изменил данные для проверок и витрин, даже если сама загрузка не удалась
     derived_changed: bool = False
+    # Счётчики записей уже зафиксированы в журнале вместе с данными (загрузка частями)
+    checkpointed: bool = False
 
     def __post_init__(self) -> None:
         self.progress = TransferProgress(self.run_id)
@@ -207,6 +209,16 @@ class RunContext:
 
     def warning(self, message: str) -> None:
         self.log("WARNING", message)
+
+    def checkpoint(self, conn) -> None:
+        """Счётчики записей в журнал в транзакции записи данных. Если загрузка частями прервётся,
+        в журнале останутся числа по зафиксированным частям, а не нули."""
+        s = self.stats
+        conn.execute(
+            """update meta.load_runs set records_received = %s, records_inserted = %s, records_updated = %s,
+                      records_unchanged = %s, records_rejected = %s where id = %s""",
+            (s.received, s.inserted, s.updated, s.unchanged, s.rejected, self.run_id))
+        self.checkpointed = True
 
     def get_watermark(self) -> str | None:
         with connection("etl") as conn:

@@ -11,6 +11,7 @@ from fastapi.responses import Response
 
 from dpo_monitor.api.deps import CurrentUser, require_role
 from dpo_monitor.db.pool import connection
+from dpo_monitor.safe_export import SafeCsvWriter
 
 router = APIRouter(prefix="/api/pk", tags=["pk"])
 mart_readers = require_role("analyst", "engineer")
@@ -117,7 +118,7 @@ def params_csv(years: str | None = Query(None, description="годы через 
     year_list = [int(y) for y in years.split(",") if y.strip().isdigit()] if years else None
     territory_list = [t.strip() for t in territories.split(",") if t.strip()] if territories else None
     buffer = io.StringIO()
-    writer = csv.writer(buffer, delimiter=";" if excel else ",", lineterminator="\n")
+    writer = SafeCsvWriter(csv.writer(buffer, delimiter=";" if excel else ",", lineterminator="\n"))
     with connection(user.role) as conn:
         if layout == "dictionary":
             writer.writerow(["param_code", "param_group", "param_name", "unit", "numerator", "minus", "denominator", "scale", "description"])

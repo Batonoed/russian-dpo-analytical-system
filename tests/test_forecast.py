@@ -9,7 +9,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from dpo_monitor.forecast.evaluation import backtest_origins, metrics, residual_quantiles, run_backtest, truncate  # noqa: E402
+from dpo_monitor.forecast.evaluation import (backtest_origins, interval, metrics, relative_error_quantiles,  # noqa: E402
+                                             residual_quantiles, run_backtest, truncate)
 from dpo_monitor.forecast.features import calendar_frame, daily_key_rate  # noqa: E402
 from dpo_monitor.forecast.models import Context, GradientBoosting, Sarimax, SeasonalNaive  # noqa: E402
 
@@ -113,3 +114,16 @@ def test_backtest_and_metrics():
     quantiles = residual_quantiles(result)
     low, high = quantiles[("sarimax", "RU", "1-7")]
     assert low <= high
+
+
+def test_relative_interval_scales_with_level():
+    """Интервал по относительным ошибкам растёт вместе с уровнем ряда, абсолютный – нет."""
+    backtest = pd.DataFrame({"model": "m", "series": "RU", "origin": pd.Timestamp("2026-08-01"),
+                             "horizon": range(1, 101), "day": pd.date_range("2026-08-02", periods=100),
+                             "yhat": 100.0, "actual": np.linspace(80, 120, 100)})
+    quantiles = relative_error_quantiles(backtest, coverage=0.8)
+    low, high = quantiles[("m", "RU")]
+    assert low < 0 < high
+    narrow, wide = interval(100.0, (low, high)), interval(300.0, (low, high))
+    assert wide[1] - wide[0] == pytest.approx(3 * (narrow[1] - narrow[0]))
+    assert interval(0.0, (low, high))[0] == 0.0

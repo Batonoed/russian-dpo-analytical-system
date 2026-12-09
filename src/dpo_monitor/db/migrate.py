@@ -22,7 +22,8 @@ APP_SCRIPTS = ("01_create_tables.sql", "04_functions.sql", "05_procedures.sql", 
                "12_training_marker.sql", "13_training_coverage.sql",
                "14_demand_breakdown.sql", "15_texts.sql", "16_catch_up.sql", "17_quarantine_causes.sql",
                "18_marker_review.sql", "19_premium_anomalies.sql", "20_pk_catalog.sql", "21_pk_measures.sql",
-               "22_pk_schedule.sql", "23_volume_and_bridge.sql", "24_failure_kind.sql")
+               "22_pk_schedule.sql", "23_volume_and_bridge.sql", "24_failure_kind.sql", "25_interrupted_runs.sql",
+               "26_reposts.sql", "27_rule_suspicions.sql", "28_effective_view_reposts.sql")
 REPLACEABLE_SCRIPTS = {"04_functions.sql", "05_procedures.sql", "08_lineage.sql", "10_forecast_models.sql", "15_texts.sql",
                        "21_pk_measures.sql"}
 
@@ -150,4 +151,29 @@ def apply_scripts(pg: EmbeddedPostgres, dbname: str) -> list[str]:
                 conn.execute(text)
                 conn.execute("insert into public.schema_migrations (filename, checksum) values (%s, %s)", (name, checksum))
             applied.append(name)
+        _analyze_unanalyzed(conn)
     return applied
+
+
+def _analyze_unanalyzed(conn) -> None:
+    """Статистика таблиц, которые PostgreSQL ещё не анализировал. Малые таблицы не набирают порога автоанализа,
+    и у них нет оценки числа строк (reltuples = -1). ANALYZE разрешён только владельцу, поэтому при запуске."""
+    tables = conn.execute(
+        """select format('%I.%I', n.nspname, c.relname) from pg_class c join pg_namespace n on n.oid = c.relnamespace
+            where c.relkind in ('r', 'm') and c.reltuples < 0
+              and n.nspname in ('app', 'raw', 'stg', 'core', 'mart', 'meta')""").fetchall()
+    for (table,) in tables:
+        conn.execute(f"analyze {table}")
+    if tables:
+        log.info("Собрана статистика таблиц без оценки числа строк: %s", len(tables))
+
+
+def unrefreshed_scripts(pg: EmbeddedPostgres, dbname: str) -> list[str]:
+    """Скрипты, применённые позже последнего пересчёта витрин. Если запуск оборвался после применения скриптов,
+    следующий запуск их уже не применяет, но пересчёт после обновления всё равно нужен."""
+    with psycopg.connect(pg.dsn(dbname, superuser=True), autocommit=True) as conn:
+        rows = conn.execute(
+            """select filename from public.schema_migrations
+                where applied_at > coalesce((select max(finished_at) from meta.mart_refreshes), '-infinity')
+                order by filename""").fetchall()
+    return [r[0] for r in rows]

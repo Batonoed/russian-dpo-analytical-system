@@ -76,7 +76,7 @@ export const DataTab = {
             <div class="layer">{{ layer }}</div>
             <button v-for="t in items" :key="t.schema + t.name" :class="{ active: selected === t.schema + '.' + t.name }"
                     @click="open(t.schema + '.' + t.name)" :title="t.description || ''">
-              <span>{{ t.name }}</span><span class="hint">≈{{ t.estimated_rows.toLocaleString('ru-RU') }}</span>
+              <span>{{ t.name }}</span><span class="hint">{{ t.is_view ? 'представление' : t.estimated_rows == null ? '–' : '≈' + t.estimated_rows.toLocaleString('ru-RU') }}</span>
             </button>
           </div>
         </aside>

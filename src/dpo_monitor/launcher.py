@@ -199,6 +199,11 @@ def main(argv: list[str] | None = None) -> int:
             applied = migrate.apply_scripts(pg, settings.database.name)
         if applied:
             log.info("Применены скрипты %s", ", ".join(applied))
+        else:
+            # Прошлый запуск мог оборваться после применения скриптов, до пересчёта витрин
+            applied = migrate.unrefreshed_scripts(pg, settings.database.name)
+            if applied:
+                log.info("Витрины не пересчитывались после скриптов %s", ", ".join(applied))
         pool.open_pool(pg.dsn(settings.database.name))
         etl_service.start(applied)
 

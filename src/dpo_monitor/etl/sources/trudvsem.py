@@ -25,8 +25,12 @@ from dpo_monitor.db.pool import connection
 from dpo_monitor.etl.base import RunContext, Source, TransferProgress
 from dpo_monitor.etl.territories import TerritoryIndex
 from dpo_monitor.etl.vacancy_rules import RULES_VERSION, detect_dpo, detect_training, strip_pii
+from dpo_monitor.settings import get_settings
 
 API_URL = "http://opendata.trudvsem.ru/api/v1/vacancies"
+# Очистка промежуточного слоя: строк в порции и порций за одну загрузку
+PURGE_BATCH = 50_000
+PURGE_MAX_BATCHES = 20
 PAGE_SIZE = 100
 WINDOW_LIMIT = PAGE_SIZE * 100
 FULL_START = datetime(2010, 1, 1, tzinfo=timezone.utc)
@@ -200,6 +204,7 @@ class TrudvsemSource(Source):
             return
         if ctx.params.get("import_dir"):
             self._import_dir(ctx, Path(ctx.params["import_dir"]))
+            self._purge_superseded(ctx)
             return
         started = datetime.now(timezone.utc)
         watermark = ctx.get_watermark()
@@ -243,6 +248,32 @@ class TrudvsemSource(Source):
                                watermark=new_watermark, mode=mode)
         for window in windows:
             window.unlink(missing_ok=True)
+        self._purge_superseded(ctx)
+
+    def _purge_superseded(self, ctx: RunContext) -> None:
+        """Версии вакансий в stg, заменённые более новыми в core, удаляются через storage.stg_superseded_days дней.
+        Без этого stg рос на ~60 МБ в день и к декабрю 2026 был втрое больше core. Текущие версии остаются – по ним
+        работают проверки качества и пересчёт признаков, исходные файлы остаются в raw для повторного разбора.
+
+        Удаление идёт порциями, каждая в своей транзакции: одно большое удаление писало гигабайты журнала
+        транзакций при почти заполненном диске. За загрузку удаляется не больше PURGE_MAX_BATCHES порций,
+        накопленное раньше уходит за несколько загрузок. Место освобождённых строк PostgreSQL занимает новыми."""
+        days = get_settings().storage.stg_superseded_days
+        deleted = 0
+        for _ in range(PURGE_MAX_BATCHES):
+            ctx.check_cancelled()
+            with connection("etl") as conn:
+                batch = conn.execute(
+                    """delete from stg.trudvsem_vacancies where ctid = any (array(
+                           select s.ctid from stg.trudvsem_vacancies s
+                             join core.vacancies v on v.vacancy_id = s.vacancy_id and s.date_modify < v.date_modify
+                             join raw.files f on f.id = s.file_id and f.fetched_at < now() - make_interval(days => %s)
+                            limit %s))""", (days, PURGE_BATCH)).rowcount
+            deleted += batch
+            if batch < PURGE_BATCH:
+                break
+        if deleted:
+            ctx.info(f"Из промежуточного слоя удалено устаревших версий вакансий {deleted}")
 
     def _reclassify_if_needed(self, ctx: RunContext) -> None:
         """Пересчёт признаков загруженных вакансий при смене RULES_VERSION или по параметру reclassify."""
@@ -534,6 +565,7 @@ class TrudvsemSource(Source):
             current = ctx.get_watermark()
             if current is None or max_modify > datetime.fromisoformat(current):
                 ctx.set_watermark(conn, max_modify.isoformat())
+        ctx.checkpoint(conn)
 
     def _write_batch(self, ctx: RunContext, conn, file_id: int, batch: list[dict]) -> None:
         conn.execute("truncate tmp_vac")

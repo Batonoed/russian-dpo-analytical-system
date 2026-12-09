@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -19,8 +20,12 @@ from dpo_monitor.api.etl import run_title
 from dpo_monitor.db.pool import connection
 from dpo_monitor.etl import service
 from dpo_monitor.etl.runner import INTERRUPTED
+from dpo_monitor.settings import get_settings
 
 router = APIRouter(prefix="/api/dashboards", tags=["dashboards"])
+
+# Оценка числа строк. У таблицы, которую PostgreSQL ещё не анализировал, reltuples = -1 – числа нет, а не ноль
+ROWS_ESTIMATE = "case when c.reltuples >= 0 then c.reltuples::bigint end"
 analyst = require_role("analyst")
 engineer = require_role("engineer")
 lineage_readers = require_role("analyst", "engineer")
@@ -131,7 +136,7 @@ def subject(territory: str = "RU", weeks: int = Query(26, ge=8, le=104), section
         by_week = {r["week_start"]: r for r in conn.execute(
             f"""select %s::date - ((%s::date - day) / 7) * 7 - 6 as week_start,
                        sum(new_vacancies)::int as vacancies, sum(new_dpo_vacancies)::int as dpo_vacancies,
-                       sum(new_training_vacancies)::int as training_vacancies
+                       sum(new_training_vacancies)::int as training_vacancies, sum(new_dpo_reposts)::int as dpo_reposts
                   from mart.vacancy_daily where day between %s and %s and {where} group by 1""",
             (last, last, first, last, *args)).fetchall()}
         weekly = []
@@ -140,6 +145,7 @@ def subject(territory: str = "RU", weeks: int = Query(26, ge=8, le=104), section
             row = by_week.get(start, {})
             vac, dpo, training = row.get("vacancies", 0), row.get("dpo_vacancies", 0), row.get("training_vacancies", 0)
             weekly.append({"week_start": start, "week_end": start + timedelta(days=6), "vacancies": vac, "dpo_vacancies": dpo,
+                           "dpo_reposts": row.get("dpo_reposts", 0),
                            "training_vacancies": training, "dpo_share": dpo / vac if vac else None,
                            "training_share": training / vac if vac else None})
 
@@ -241,7 +247,7 @@ def subject(territory: str = "RU", weeks: int = Query(26, ge=8, le=104), section
            "dpo_28d": own["dpo_28d"], "dpo_prev_28d": own["dpo_prev_28d"],
            "dpo_28d_change": (own["dpo_28d"] - own["dpo_prev_28d"]) / own["dpo_prev_28d"] if own["dpo_prev_28d"] else None,
            "dpo_28d_rank": rank, "dpo_28d_peers": len(peers) or None,
-           "dpo_week": cur["dpo_vacancies"], "dpo_prev_week": prev["dpo_vacancies"],
+           "dpo_week": cur["dpo_vacancies"], "dpo_prev_week": prev["dpo_vacancies"], "dpo_week_reposts": cur["dpo_reposts"],
            "dpo_week_change": (cur["dpo_vacancies"] - prev["dpo_vacancies"]) / prev["dpo_vacancies"] if prev["dpo_vacancies"] else None,
            "dpo_share_week": cur["dpo_share"], "dpo_share_prev_week": prev["dpo_share"],
            "training_week": cur["training_vacancies"], "training_prev_week": prev["training_vacancies"],
@@ -356,9 +362,11 @@ def ops(days: int = Query(30, ge=7, le=180), user: CurrentUser = Depends(enginee
                  from pg_class c join pg_namespace n on n.oid = c.relnamespace
                 where c.relkind in ('r', 'm') and n.nspname in ('app', 'raw', 'stg', 'core', 'mart', 'meta')""").fetchone()
         tables = conn.execute(
-            """select schemaname || '.' || relname as name, n_live_tup as rows, pg_total_relation_size(relid) as bytes
-                 from pg_stat_user_tables where schemaname in ('raw', 'stg', 'core', 'mart', 'meta')
-                order by pg_total_relation_size(relid) desc limit 8""").fetchall()
+            # Оценка планировщика (pg_class.reltuples). Счётчик n_live_tup обнуляется после аварийной остановки сервера
+            f"""select n.nspname || '.' || c.relname as name, {ROWS_ESTIMATE} as rows, pg_total_relation_size(c.oid) as bytes
+                  from pg_class c join pg_namespace n on n.oid = c.relnamespace
+                 where c.relkind in ('r', 'm') and n.nspname in ('raw', 'stg', 'core', 'mart', 'meta')
+                 order by pg_total_relation_size(c.oid) desc limit 8""").fetchall()
 
     alerts = []
     try:
@@ -401,6 +409,13 @@ def ops(days: int = Query(30, ge=7, le=180), user: CurrentUser = Depends(enginee
                        "text": f"Правил уровня «ошибка» с нарушениями {len(failed_rules)} ({', '.join(q['rule_name'] for q in failed_rules[:3])}{'…' if len(failed_rules) > 3 else ''})"})
     if warning_rules:
         alerts.append({"level": "warning", "area": "Качество", "text": f"Правил уровня «предупреждение» с нарушениями {len(warning_rules)}"})
+    # При переполнении диска PostgreSQL останавливается, предупреждение – заранее
+    disk = shutil.disk_usage(paths.runtime_root())
+    min_free = get_settings().storage.min_free_gb
+    if disk.free < min_free * 1024 ** 3:
+        alerts.append({"level": "error" if disk.free < min_free * 1024 ** 3 / 2 else "warning", "area": "Хранение",
+                       "text": f"На диске рабочего каталога свободно {disk.free / 1024 ** 3:.1f} ГБ, порог {min_free:g} ГБ".replace(".", ","),
+                       "details": f"Рабочий каталог {paths.runtime_root()}. Освободите место или удалите старые резервные копии"})
     open_cases = quarantine.get("new", 0) + quarantine.get("in_review", 0)
     if open_cases:
         alerts.append({"level": "info", "area": "Качество", "text": f"Случаев в карантине, ждущих решения методиста, {open_cases}"})
@@ -437,7 +452,8 @@ def ops(days: int = Query(30, ge=7, le=180), user: CurrentUser = Depends(enginee
         },
         "forecast_runs": list(reversed(forecast_runs)), "forecast_targets": forecast_targets, "collector": collector,
         "mart_refreshes": list(reversed(refreshes)),
-        "storage": {"db_bytes": storage["db_bytes"], "files": _files_size(), "tables": tables},
+        "storage": {"db_bytes": storage["db_bytes"], "files": _files_size(), "tables": tables,
+                    "disk_free": disk.free, "disk_total": disk.total},
     }
 
 
@@ -449,8 +465,9 @@ def lineage(user: CurrentUser = Depends(lineage_readers)) -> dict:
         health = {r["source_code"]: r for r in conn.execute(
             "select source_code, last_run_status, last_success_at from mart.source_health").fetchall()}
         stats = {r["name"]: r["rows"] for r in conn.execute(
-            """select schemaname || '.' || relname as name, n_live_tup as rows from pg_stat_user_tables
-                where schemaname in ('raw', 'stg', 'core', 'mart', 'meta')""").fetchall()}
+            f"""select n.nspname || '.' || c.relname as name, {ROWS_ESTIMATE} as rows
+                  from pg_class c join pg_namespace n on n.oid = c.relnamespace
+                 where c.relkind in ('r', 'm') and n.nspname in ('raw', 'stg', 'core', 'mart', 'meta')""").fetchall()}
         mart_refreshed = conn.execute("select max(finished_at) as t from meta.mart_refreshes").fetchone()["t"]
         forecast_at = conn.execute("select max(finished_at) as t from meta.forecast_runs where status = 'success'").fetchone()["t"]
     for n in nodes:

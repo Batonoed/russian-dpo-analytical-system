@@ -40,13 +40,15 @@ begin
     -- Новые вакансии по дате публикации. Профобучение считается без вакансий, где требуется и ДПО
     delete from mart.vacancy_daily;
     insert into mart.vacancy_daily (day, territory_code, federal_district_code, new_vacancies, new_dpo_vacancies,
-                                    new_work_places, new_dpo_work_places, new_training_vacancies)
+                                    new_work_places, new_dpo_work_places, new_training_vacancies, new_reposts, new_dpo_reposts)
     select v.creation_date, v.territory_code, t.parent_code,
            count(*),
            count(*) filter (where v.requires_dpo),
            coalesce(sum(coalesce(v.work_places, 1)), 0),
            coalesce(sum(coalesce(v.work_places, 1)) filter (where v.requires_dpo), 0),
-           count(*) filter (where v.requires_training and not v.requires_dpo)
+           count(*) filter (where v.requires_training and not v.requires_dpo),
+           count(*) filter (where v.reposted_from is not null),
+           count(*) filter (where v.reposted_from is not null and v.requires_dpo)
       from core.vacancies_effective v
       join core.territories t on t.code = v.territory_code
      where v.creation_date between date '2015-01-01' and v_today
@@ -391,6 +393,7 @@ declare
     v_measured numeric;
     v_details  jsonb;
     v_params   jsonb;
+    v_cutoff   date;
     v_year     integer;
     v_new      integer;
     v_resolved integer;
@@ -478,6 +481,39 @@ begin
                jsonb_build_object('note', 'Повторы исключены из витрин (core.vacancies.duplicate_of)',
                                   'not_compared', (select count(*) from core.vacancies where employer_inn is null or address is null))
           from meta.quality_rules where code = 'vac_duplicates';
+    end if;
+
+    -- Переразмещение – вакансия заменила закрытую вакансию того же работодателя на ту же должность в том же субъекте.
+    -- Пересчитываются только недавние: у старых вакансий закрытия предшественников уже отмечены
+    select params into v_params from meta.quality_rules where code = 'vac_reposts' and is_enabled;
+    if found then
+        -- Первый расчёт – по всей истории
+        v_cutoff := case when exists (select 1 from core.vacancies where reposted_from is not null)
+                         then v_today - (v_params ->> 'recheck_days')::integer else date '2010-01-01' end;
+        update core.vacancies set reposted_from = null
+         where reposted_from is not null and creation_date >= v_cutoff;
+        with keyed as (
+            select vacancy_id, employer_inn, territory_code, creation_date, closed_at, duplicate_of,
+                   lower(regexp_replace(coalesce(job_name, ''), '\s+', ' ', 'g')) as job_key
+              from core.vacancies
+             where employer_inn is not null and territory_code is not null and creation_date is not null),
+        pairs as (
+            select distinct on (v.vacancy_id) v.vacancy_id, p.vacancy_id as prev_id
+              from keyed v join keyed p using (employer_inn, territory_code, job_key)
+             where v.creation_date >= v_cutoff
+               and v.duplicate_of is null and p.vacancy_id <> v.vacancy_id
+               and p.closed_at is not null and p.creation_date < v.creation_date
+               and p.closed_at between v.creation_date - (v_params ->> 'closed_before_days')::integer
+                                   and v.creation_date + (v_params ->> 'closed_after_days')::integer
+             order by v.vacancy_id, p.closed_at desc)
+        update core.vacancies v set reposted_from = p.prev_id from pairs p where p.vacancy_id = v.vacancy_id;
+        select count(*), count(reposted_from) into v_checked, v_failed
+          from core.vacancies where employer_inn is not null and duplicate_of is null;
+        insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, measured_value, details)
+        select v_run, code, meta.quality_status(v_failed, severity), v_checked, v_failed,
+               round(v_failed::numeric / nullif(v_checked, 0), 6),
+               jsonb_build_object('note', 'Переразмещения остаются в витринах, в mart.vacancy_daily считаются отдельно')
+          from meta.quality_rules where code = 'vac_reposts';
     end if;
 
     -- Допустимость значений

@@ -124,3 +124,24 @@ def residual_quantiles(backtest: pd.DataFrame, coverage: float = 0.8, bucket_fn=
     for (model, name, bucket), part in frame.groupby(["model", "series", "bucket"]):
         result[(model, name, bucket)] = (float(part["residual"].quantile(low_q)), float(part["residual"].quantile(high_q)))
     return result
+
+
+def relative_error_quantiles(backtest: pd.DataFrame, coverage: float = 0.8) -> dict[tuple[str, str], tuple[float, float]]:
+    """Интервал прогноза вакансий по квантилям относительных ошибок ряда на проверке, общим для всех горизонтов.
+
+    Ошибка делится на прогноз (не меньше 1), интервал – yhat + max(yhat, 1) · q. Абсолютные квантили по корзинам
+    горизонта (residual_quantiles) брались по 42 точкам ряда и с периода проверки, когда уровень ряда был ниже,
+    поэтому при росте ряда интервал 80 % покрывал около 70 % дней. Относительные квантили по 168 точкам ряда
+    на прогнозах 20.09–03.12.2026 покрывают 78 % дней по всем рядам и 81 % по РФ.
+    """
+    low_q, high_q = (1 - coverage) / 2, 1 - (1 - coverage) / 2
+    frame = backtest.dropna(subset=["actual"]).copy()
+    frame["relative"] = (frame["actual"] - frame["yhat"]) / np.maximum(frame["yhat"], 1.0)
+    return {(model, name): (float(part["relative"].quantile(low_q)), float(part["relative"].quantile(high_q)))
+            for (model, name), part in frame.groupby(["model", "series"])}
+
+
+def interval(yhat: float, quantiles: tuple[float, float]) -> tuple[float, float]:
+    scale = max(yhat, 1.0)
+    low, high = quantiles
+    return max(0.0, yhat + scale * low), max(0.0, yhat + scale * high)

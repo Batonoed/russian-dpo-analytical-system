@@ -190,6 +190,11 @@ export const ForecastTab = {
             <div class="kpi-value">{{ fmt(summary.week.wape) }}</div>
             <div class="kpi-sub"><span class="delta" :class="skillClass(summary.week)">{{ pct(summary.week.skill_vs_baseline) }}</span> против базовой</div>
           </div>
+          <div class="kpi-card" v-if="data.interval_check && data.interval_check.days">
+            <div class="kpi-title">Попадание в интервал 80 %</div>
+            <div class="kpi-value">{{ Math.round(data.interval_check.coverage * 100) }} %</div>
+            <div class="kpi-sub muted">из {{ data.interval_check.days }} последних дней, вне интервала {{ data.interval_check.outside }}</div>
+          </div>
           <div class="kpi-card">
             <div class="kpi-title">Последний факт</div>
             <div class="kpi-value" style="font-size: 20px">{{ data.run.last_actual_day }}</div>
@@ -198,7 +203,7 @@ export const ForecastTab = {
         </div>
         <div class="card"><div ref="chartEl" class="chart"></div>
           <p class="hint">Расчёт от {{ formatDateTime(data.run.finished_at) }}. Источник – {{ data.target.source }}, единица измерения – {{ data.target.unit }}.
-            Интервал построен по фактическим ошибкам выбранной модели на проверке.
+            Интервал построен по относительным ошибкам выбранной модели на проверке, «попадание» – доля прошедших дней, оказавшихся внутри интервала прогноза, сделанного до них.
             <template v-if="!isMonthly && data.collection_start_day">Дни до {{ data.collection_start_day }} восстановлены по кривой дожития вакансий,
             потому что в первом полном срезе закрытые вакансии уже отсутствовали. Пунктир – то, что наблюдалось в срезе.</template></p>
         </div>
