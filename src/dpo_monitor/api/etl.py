@@ -1,12 +1,15 @@
 """API инженера данных. Источники, запуски загрузок, журналы."""
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import deque
 from datetime import date
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from dpo_monitor import paths
 from dpo_monitor.api.deps import CurrentUser, audit, require_role
@@ -15,14 +18,18 @@ from dpo_monitor.etl import service
 from dpo_monitor.etl.base import RunParamsError
 from dpo_monitor.etl.failures import KINDS, kind_of
 from dpo_monitor.etl.runner import RunAlreadyActive
-from dpo_monitor.etl.sources.minobr_1pk import MIN_YEAR
+from dpo_monitor.etl.form1pk import parse_workbook
+from dpo_monitor.etl.http import SIGNATURES
+from dpo_monitor.etl.sources.minobr_1pk import MIN_YEAR, UPLOAD_DIR, Minobr1PkSource, expected_types, workbook_files
 from dpo_monitor.etl.scheduler import parse_cron
 
 def run_title(r: str = "r", s: str = "s") -> str:
     """Название запуска для журналов. У сводов 1-ПК в скобках год, чтобы инженер видел, какой свод загружается."""
     return f"""case when {r}.source_code = 'minobr_1pk' then {s}.name || ' (' || coalesce(
                    (select string_agg(y, ', ' order by y) from jsonb_array_elements_text(
-                        case when jsonb_typeof({r}.params -> 'years') = 'array' then {r}.params -> 'years' end) y),
+                        case when jsonb_typeof({r}.params -> 'years') = 'array' then {r}.params -> 'years' end) y)
+                       || case when {r}.params ? 'upload' then ', из файла' else '' end,
+                   {r}.params ->> 'failed_year',
                    case when {r}.params ->> 'reparse' = 'true' then 'повторный разбор'
                         when {r}.params ->> 'cells_only' = 'true' then 'разметка ячеек' end,
                    case when {r}.status in ('success', 'partial') then {r}.watermark_after end,
@@ -140,9 +147,79 @@ def pk_years(user: CurrentUser = Depends(engineer)) -> dict:
             """select l.message, l.logged_at from meta.run_log l join meta.load_runs r on r.id = l.run_id
                 where r.source_code = 'minobr_1pk' and l.message like 'Найдены своды за годы %'
                 order by l.id desc limit 1""").fetchone()
+        last = conn.execute(
+            """select id, status, error_kind, error_message, params from meta.load_runs
+                where source_code = 'minobr_1pk' and status <> 'cancelled' order by queued_at desc limit 1""").fetchone()
     site_years = [int(y) for y in re.findall(r"\d{4}", site["message"])] if site else None
+    blocked = None
+    if last and kind_of(last) == "blocked":
+        years = last["params"].get("years") if isinstance(last["params"].get("years"), list) else None
+        blocked = {"run_id": last["id"], "year": last["params"].get("failed_year") or (years[0] if years else None)}
     return {"loaded": loaded, "min_year": MIN_YEAR, "max_year": date.today().year,
-            "site_years": site_years, "site_checked_at": site["logged_at"] if site else None}
+            "site_years": site_years, "site_checked_at": site["logged_at"] if site else None, "blocked": blocked}
+
+
+UPLOAD_MAX_BYTES = 300 * 1024 * 1024
+TYPE_NAMES = {".zip": "архив zip", ".rar": "архив rar", ".xlsx": "книга xlsx", ".xls": "книга xls"}
+
+
+def _year_in_file(name: str, content: bytes) -> int | None:
+    """Год свода из заголовка первой книги файла. Архив rar не распаковывается заранее, его год проверит загрузка."""
+    if Path(name).suffix.lower() == ".rar":
+        return None
+    for member, data in workbook_files(name, content)[:3]:
+        try:
+            year = parse_workbook(data, member).year
+        except Exception:  # noqa: BLE001 – повреждённую книгу разберёт и опишет загрузка
+            continue
+        if year:
+            return year
+    return None
+
+
+@router.post("/sources/minobr_1pk/upload", status_code=status.HTTP_202_ACCEPTED)
+async def pk_upload(request: Request, year: int = Query(...), name: str = Query(..., min_length=1, max_length=255),
+                    user: CurrentUser = Depends(engineer)) -> dict:
+    """Свод 1-ПК из файла, когда сайт Минобрнауки не отдаёт данные. Тело запроса – содержимое файла."""
+    if service.runner is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Конвейер не запущен")
+    if not MIN_YEAR <= year <= date.today().year:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"Своды публикуются с {MIN_YEAR} года")
+    suffix = Path(name).suffix.lower()
+    allowed = expected_types(year)
+    if suffix not in allowed:
+        what = " или ".join(TYPE_NAMES[t] for t in allowed)
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            f"Свод за {year} год публикуется как {what}, а выбран файл «{name}»")
+    content = await request.body()
+    if not content:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Файл пустой")
+    if len(content) > UPLOAD_MAX_BYTES:
+        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Файл больше 300 МБ, это не свод 1-ПК")
+    if not content.startswith(SIGNATURES[suffix]):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            f"Файл «{name}» не является {TYPE_NAMES[suffix]}. Возможно, вместо свода скачалась страница сайта")
+    try:
+        found = await run_in_threadpool(_year_in_file, name, content)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"Файл «{name}» не удалось прочитать ({exc})") from exc
+    if found and found != year:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            f"В файле свод за {found} год, а загружается свод за {year} год. Выберите файл свода за {year} год")
+    folder = paths.runtime_root() / "files" / Minobr1PkSource.code / UPLOAD_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    stored = folder / f"{year}_{hashlib.sha256(content).hexdigest()[:16]}{suffix}"
+    stored.write_bytes(content)
+    params = {"years": [year], "upload": stored.name, "file_name": name}
+    try:
+        run_id = service.runner.queue(Minobr1PkSource.code, "manual", role="engineer", user_id=user.id, params=params)
+    except RunAlreadyActive as exc:
+        stored.unlink(missing_ok=True)
+        raise HTTPException(status.HTTP_409_CONFLICT, "Загрузка сводов 1-ПК уже выполняется, дождитесь её окончания") from exc
+    with connection("auth") as conn:
+        audit(conn, request, user, "run.started", "run", run_id,
+              {"source": Minobr1PkSource.code, "params": params, "size_bytes": len(content)})
+    return {"run_id": run_id, "year": year, "year_checked": found is not None}
 
 
 @router.post("/runs/{run_id}/cancel")

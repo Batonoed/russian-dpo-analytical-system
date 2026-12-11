@@ -3,6 +3,7 @@ import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from
 import { api, formatDateTime } from '/static/api.js';
 import { themeColors, useChart, axisStyle, num, percent, change, formatDate, shortDate, bytes, hours } from '/static/charts.js';
 import { StatusBadge, formatDuration } from '/static/etl.js';
+import { PkUploadDialog } from '/static/pk_upload.js';
 
 const FORECAST_COLOR = '#d97706';
 // Сокращения видов требований для оси графика
@@ -547,7 +548,7 @@ function readDismissed() {
 }
 
 export const OpsDashboardTab = {
-  components: { StatusBadge },
+  components: { StatusBadge, PkUploadDialog },
   setup() {
     const days = ref(30);
     const data = ref(null);
@@ -663,7 +664,14 @@ export const OpsDashboardTab = {
     watch(days, load);
     onMounted(() => { load(); timer = setInterval(load, 30000); document.addEventListener('click', closeMenu); });
     onUnmounted(() => { clearInterval(timer); document.removeEventListener('click', closeMenu); });
-    return { days, data, error, load, runsEl, durationEl, forecastEl, totals, lastForecast, status, forecastTarget, forecastTargets,
+    const pkUpload = ref(null);
+    const pkUploadNote = ref('');
+    function pkUploadStarted(runId) {
+      pkUploadNote.value = `Свод за ${pkUpload.value.year} год из файла поставлен в загрузку №${runId}. Ход загрузки – на вкладке «ETL-конвейер».`;
+      pkUpload.value = null;
+      load();
+    }
+    return { pkUpload, pkUploadNote, pkUploadStarted, days, data, error, load, runsEl, durationEl, forecastEl, totals, lastForecast, status, forecastTarget, forecastTargets,
              visibleAlerts, hiddenCount, dismissed, menuFor, toggleMenu, dismiss, restore, refreshNow, noticeKey, NOTICE_STATUS,
              FRESHNESS, LEVEL, QUALITY_STATUS, FORECAST_STATUS, num, percent, bytes, hours, formatDateTime, formatDate, formatDuration };
   },
@@ -696,12 +704,15 @@ export const OpsDashboardTab = {
                 @click="toggleMenu(a)" @keydown.enter.prevent="toggleMenu(a)" @keydown.esc="menuFor = null">
               <span class="dot"></span>
               <div class="notice-body"><div class="notice-area">{{ a.area }}</div><div>{{ a.text }}</div>
-                <div v-if="a.details" class="hint details">{{ a.details }}</div></div>
+                <div v-if="a.details" class="hint details">{{ a.details }}</div>
+                <button v-if="a.upload" class="primary" @click.stop="pkUpload = a.upload">Скачать вручную</button></div>
               <div v-if="menuFor === noticeKey(a)" class="notice-menu" role="menu" @click.stop>
                 <button role="menuitem" @click="dismiss(a)">Удалить</button>
               </div>
             </li>
           </ul>
+          <PkUploadDialog v-if="pkUpload" :year="pkUpload.year" :run-id="pkUpload.run_id" @close="pkUpload = null" @started="pkUploadStarted" />
+          <p v-if="pkUploadNote" class="notice">{{ pkUploadNote }}</p>
           <p v-else-if="hiddenCount" class="muted notices-empty">Все уведомления скрыты. Кнопка «Восстановить» вернёт их.</p>
           <p v-else class="muted notices-empty">Источники свежие, сбоев за сутки нет, нарушений правил уровня «ошибка» нет.</p>
         </div>

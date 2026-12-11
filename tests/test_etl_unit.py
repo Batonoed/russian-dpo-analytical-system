@@ -267,9 +267,12 @@ def test_pk_page_instead_of_archive_is_not_stored(monkeypatch, tmp_path):
     source = Minobr1PkSource()
     monkeypatch.setattr(source, "_process_archive", lambda *a, **k: pytest.fail("заглушка ушла в разбор архива"))
     ctx = SimpleNamespace(http=make_client(maintenance_handler), info=lambda m: None)
-    with pytest.raises(SourceUnavailable, match=r"^2025 – вместо файла «Своды 1-ПК 2025\.zip» сайт вернул страницу HTML "
-                                                r"\(переадресация на https://noaccess\.example\.test/maintenance/.*технические работы"):
+    ctx.run_id = 1
+    # Переадресация на noaccess.* – ограничение доступа (так Минобрнауки отвечает на запросы не из России)
+    with pytest.raises(SourceUnavailable, match=r"^2025 – Данные не доступны\. Попробуйте скачать вручную\. .*"
+                                                r"переадресация на https://noaccess\.example\.test/maintenance/") as error:
         source._load_year(ctx, 2025, "https://example.test/upload/2026/04/Своды 1-ПК 2025.zip", force=False)
+    assert error.value.kind == "blocked"
     assert not any(tmp_path.iterdir())
 
 

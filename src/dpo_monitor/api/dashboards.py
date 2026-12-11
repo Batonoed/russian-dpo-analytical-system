@@ -394,7 +394,9 @@ def ops(days: int = Query(30, ge=7, le=180), user: CurrentUser = Depends(enginee
             # Сбой, который система устранит сама, – замечание, остальные требуют вмешательства инженера
             level = "warning" if failure["retry_mode"] == "retry" else "error"
             alerts.append({"level": level, "area": "Загрузки", "text": failure["message"],
-                           "details": f"Запуск №{failure['run_id']}. {failure['error']}" if failure["error"] else None})
+                           "details": f"Запуск №{failure['run_id']}. {failure['error']}" if failure["error"] else None,
+                           "upload": {"year": failure["upload_year"], "run_id": failure["run_id"]}
+                           if failure.get("upload_year") else None})
         elif s["failed_24h"]:
             alerts.append({"level": "warning", "area": "Загрузки",
                            "text": f"{s['name']} – неуспешных загрузок за сутки {s['failed_24h']}, последняя загрузка прошла"})

@@ -44,6 +44,14 @@ def missed_run(expression: str, last_attempt: datetime | None, now: datetime) ->
     return due if due is not None and due <= now else None
 
 
+def upload_year(code: str, kind: str | None, params: dict | None) -> int | None:
+    """Год свода 1-ПК, который инженер может загрузить из файла после сбоя «данные не доступны»."""
+    if code != "minobr_1pk" or kind != "blocked" or not params:
+        return None
+    years = params.get("years") if isinstance(params.get("years"), list) else None
+    return params.get("failed_year") or (years[0] if years else None)
+
+
 def retry_due(runs: list[dict], now: datetime, after_hours: int, max_retries: int) -> tuple[datetime, int] | None:
     """Пора ли повторить плановую загрузку после ошибки (правила в failures.retry_plan).
     Возвращает время повтора и его номер."""
@@ -145,7 +153,7 @@ class Scheduler:
     def _history(codes: list[str], limit: int) -> dict[str, list[dict]]:
         with connection("etl") as conn:
             return {code: conn.execute(
-                """select id, status, trigger_type, finished_at, error_kind, error_message from meta.load_runs
+                """select id, status, trigger_type, finished_at, error_kind, error_message, params from meta.load_runs
                     where source_code = %s and status <> 'cancelled' order by queued_at desc limit %s""",
                 (code, limit)).fetchall() for code in codes}
 
@@ -183,6 +191,7 @@ class Scheduler:
                 "error": last["error_message"], "finished_at": last["finished_at"], "retry_mode": plan["mode"],
                 "retry_at": plan.get("at"), "retry_attempt": plan.get("attempt"), "retry_max": plan.get("max"),
                 "message": engineer_message(names[code], kind, plan, self.next_run(code)),
+                "upload_year": upload_year(code, kind, last.get("params")),
             }
         return notices
 

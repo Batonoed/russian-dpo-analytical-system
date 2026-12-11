@@ -11,6 +11,11 @@ MSK = timezone(timedelta(hours=3))
 
 # retry – помогает ли повтор через несколько часов
 KINDS: dict[str, dict] = {
+    "blocked": {
+        "title": "данные не доступны",
+        "action": "Попробуйте скачать вручную. Скачайте файл на странице источника и загрузите его кнопкой "
+                  "«Скачать вручную» в карточке загрузки",
+        "retry": False},
     "maintenance": {
         "title": "сайт источника вместо файла отдаёт страницу (технические работы)",
         "action": "Действий не требуется. Если сбой держится несколько дней, откройте адрес из журнала запуска в браузере",
@@ -77,6 +82,8 @@ def kind_of(run: dict) -> str | None:
     text = run.get("error_message") or ""
     if re.search(r"HTTP 404|HTTP 410|книги нет на сайте|Не загружены книги", text):
         return "missing"
+    if "noaccess." in text or "Данные не доступны" in text:
+        return "blocked"
     if re.search(r"страницу HTML|технические работы", text):
         return "maintenance"
     if "сертификат" in text:

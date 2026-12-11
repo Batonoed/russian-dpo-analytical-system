@@ -2,6 +2,7 @@
 import { ref, reactive, computed, onMounted, onUnmounted } from '/static/vendor/vue.esm-browser.prod.js';
 import { api, formatDateTime } from '/static/api.js';
 import { ForecastRunsCard } from '/static/forecast.js';
+import { PkUploadDialog } from '/static/pk_upload.js';
 
 export const STATUS = {
   queued: { title: 'В очереди', cls: 'st-queued' },
@@ -61,7 +62,7 @@ export const StatusBadge = {
 
 // Источники
 export const SourcesTab = {
-  components: { StatusBadge },
+  components: { StatusBadge, PkUploadDialog },
   setup() {
     const sources = ref([]);
     const error = ref('');
@@ -186,13 +187,23 @@ export const SourcesTab = {
       loadPk();
       load();
     }
+    // «Скачать вручную»: год из упавшей загрузки или выбранный в блоке
+    const pkUpload = ref(null);
+    function openPkUpload(year, runId = null) { pkUpload.value = { year, runId }; }
+    function pkUploadStarted(runId) {
+      const year = pkUpload.value.year;
+      pkUpload.value = null;
+      clearInterval(pkTimer);
+      pkRun.value = { year, state: 'running', text: `Свод за ${year} год из файла поставлен в загрузку №${runId}. Разбор обычно занимает 2–3 минуты.` };
+      pkTimer = setInterval(() => watchPkRun(runId, year), 3000);
+    }
     onMounted(loadPk);
     onUnmounted(() => clearInterval(pkTimer));
 
     usePolling(load, 10000);
     return { sources, error, notice, editing, run, toggle, startEdit, saveSchedule, formatDateTime, ACCESS,
              paramsFor, startParams, runWithParams, PARAM_HINTS, paramText,
-             pk, pkYear, pkYears, pkRun, pkLoadedText, loadPkYear };
+             pk, pkYear, pkYears, pkRun, pkLoadedText, loadPkYear, pkUpload, openPkUpload, pkUploadStarted };
   },
   template: `
     <section>
@@ -247,6 +258,12 @@ export const SourcesTab = {
           <button class="primary" :disabled="!pkYear || (pkRun && pkRun.state === 'running')">Загрузить свод</button>
         </form>
         <p v-if="pkRun" :class="{ error: pkRun.state === 'error', notice: pkRun.state === 'done', hint: pkRun.state === 'running' }">{{ pkRun.text }}</p>
+        <div v-if="pk.blocked && pk.blocked.year && !(pkRun && pkRun.state === 'running')" class="notice-block">
+          <p class="error">Свод за {{ pk.blocked.year }} год: данные не доступны (загрузка №{{ pk.blocked.run_id }}). Попробуйте скачать вручную.</p>
+          <button class="primary" @click="openPkUpload(pk.blocked.year, pk.blocked.run_id)">Скачать вручную</button>
+        </div>
+        <button v-else-if="pkRun && pkRun.state === 'error' && pkRun.year" @click="openPkUpload(pkRun.year)">Скачать вручную</button>
+        <PkUploadDialog v-if="pkUpload" :year="pkUpload.year" :run-id="pkUpload.runId" @close="pkUpload = null" @started="pkUploadStarted" />
       </div>
       <form v-if="paramsFor" class="card form-grid" @submit.prevent="runWithParams">
         <h3>Запуск «{{ paramsFor.source.name }}» с параметрами</h3>
@@ -272,7 +289,7 @@ export const SourcesTab = {
 
 // Журнал загрузок
 export const PipelineTab = {
-  components: { StatusBadge, ForecastRunsCard },
+  components: { StatusBadge, ForecastRunsCard, PkUploadDialog },
   setup() {
     const runs = ref([]);
     const sources = ref([]);
@@ -307,8 +324,20 @@ export const PipelineTab = {
         avg: done.length ? done.reduce((a, r) => a + Number(r.duration_sec || 0), 0) / done.length : null,
       };
     });
+    // Год свода для «Скачать вручную»: у плановой загрузки – год, на котором она остановилась
+    const uploadYear = computed(() => {
+      const r = selected.value;
+      if (!r || r.source_code !== 'minobr_1pk' || r.status !== 'failed' || r.error_kind !== 'blocked') return null;
+      return r.params.failed_year || (Array.isArray(r.params.years) ? r.params.years[0] : null);
+    });
+    const uploading = ref(false);
+    async function uploadStarted(runId) {
+      uploading.value = false;
+      await load();
+      open({ id: runId });
+    }
     return { runs, sources, filter, selected, error, load, open, cancel, summary, formatDateTime, formatDuration, formatBytes,
-             formatSpeed, formatTotal, TRIGGER, STATUS };
+             formatSpeed, formatTotal, TRIGGER, STATUS, uploadYear, uploading, uploadStarted };
   },
   template: `
     <section>
@@ -342,9 +371,11 @@ export const PipelineTab = {
         </table>
       </div>
       <div v-if="selected" class="card">
+        <PkUploadDialog v-if="uploading && uploadYear" :year="uploadYear" :run-id="selected.id" @close="uploading = false" @started="uploadStarted" />
         <div class="section-head"><h3>Запуск №{{ selected.id }}, {{ selected.source_name }}</h3>
           <div class="buttons">
             <button v-if="selected.status === 'running' || selected.status === 'queued'" class="danger" @click="cancel(selected)">Отменить</button>
+            <button v-if="uploadYear" class="primary" @click="uploading = true">Скачать вручную</button>
             <button @click="selected = null">Закрыть</button>
           </div>
         </div>

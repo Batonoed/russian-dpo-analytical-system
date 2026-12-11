@@ -5,7 +5,8 @@
 ячеек (поле ввода или «Х» по большинству книг) и соответствие ячеек справочнику показателей.
 
 Параметры – years, force (повторно обработать архив), reparse (разобрать сохранённые архивы без сайта),
-cells_only (только разметка ячеек и справочник показателей).
+cells_only (только разметка ячеек и справочник показателей), upload и file_name (свод, загруженный инженером
+из файла, когда сайт не отдаёт данные).
 
 Своды с 2018 года – архивы книг по РФ, округам и субъектам (zip, за 2018 год rar). Своды 2014–2017 годов
 опубликованы одной книгой по РФ (xlsx, за 2015 год xls). Архив rar распаковывается встроенной в Windows
@@ -40,7 +41,8 @@ PAGE_URL = "https://minobrnauki.gov.ru/action/stat/added/"
 FORM_CODE = "1-PK"
 MIN_YEAR = 2014
 FILE_TYPES = (".zip", ".rar", ".xlsx", ".xls")
-PARAMS = {"years", "force", "reparse", "cells_only"}
+PARAMS = {"years", "force", "reparse", "cells_only", "upload", "file_name"}
+UPLOAD_DIR = "upload"  # files/minobr_1pk/upload – своды, загруженные вручную
 LINK_RE = re.compile(r'href="([^"]+\.(?:zip|rar|xlsx?|7z))"[^>]*>([^<]*)', re.IGNORECASE)
 
 
@@ -93,6 +95,35 @@ def _zip_name(info: zipfile.ZipInfo) -> str:
         return info.filename
 
 
+def upload_path(relative: str) -> Path:
+    """Файл свода, загруженный вручную. Допускаются только файлы из папки загрузок."""
+    root = (paths.runtime_root() / "files" / Minobr1PkSource.code / UPLOAD_DIR).resolve()
+    path = (root / Path(relative).name).resolve()
+    if path.parent != root:
+        raise RunParamsError("Недопустимый путь к файлу свода")
+    return path
+
+
+def expected_types(year: int) -> tuple[str, ...]:
+    """В каком виде Минобрнауки публикует свод за год."""
+    if year >= 2019:
+        return (".zip",)
+    if year == 2018:
+        return (".rar",)
+    return (".xlsx", ".xls")
+
+
+def check_year(year: int, workbooks: dict) -> None:
+    """Год в заголовках книг свода совпадает с годом загрузки. Книги без года в заголовке не мешают."""
+    years = Counter(wb.year for wb in workbooks.values() if getattr(wb, "year", None))
+    if not years:
+        return
+    found, _ = years.most_common(1)[0]
+    if found != year:
+        raise RunParamsError(f"Файл содержит свод за {found} год, а загружается свод за {year} год. "
+                             f"Выберите файл свода за {year} год")
+
+
 class Minobr1PkSource(Source):
     code = "minobr_1pk"
     name = "Своды формы № 1-ПК Минобрнауки России"
@@ -107,6 +138,12 @@ class Minobr1PkSource(Source):
         unknown = sorted(set(params) - PARAMS)
         if unknown:
             raise RunParamsError(f"Неизвестный параметр «{unknown[0]}». Допустимы years, force, reparse, cells_only")
+        if "upload" in params:
+            years = params.get("years")
+            if not (isinstance(years, list) and len(years) == 1):
+                raise RunParamsError("Свод из файла загружается за один год, параметр years – список из одного года")
+            if not isinstance(params["upload"], str) or not upload_path(params["upload"]).is_file():
+                raise RunParamsError("Загруженный файл свода не найден, загрузите его заново")
         for flag in ("force", "reparse", "cells_only"):
             if flag in params and not isinstance(params[flag], bool):
                 raise RunParamsError(f"Параметр {flag} принимает значение true или false")
@@ -132,6 +169,9 @@ class Minobr1PkSource(Source):
             return
         if ctx.params.get("reparse"):
             self._reparse(ctx)
+            return
+        if ctx.params.get("upload"):
+            self._load_upload(ctx)
             return
         page = ctx.http.get(PAGE_URL)
         archives = discover_archives(page.text)
@@ -176,12 +216,38 @@ class Minobr1PkSource(Source):
         response = ctx.http.get(url, expect_size=True)
         problem = not_a_file(response, file_name)
         if problem:
+            kind = problem_kind(response)
+            # Год неудачной загрузки нужен окну «Скачать вручную», у плановой загрузки он в параметрах не указан
+            try:
+                with connection("etl") as conn:
+                    conn.execute("update meta.load_runs set params = params || jsonb_build_object('failed_year', %s) "
+                                 "where id = %s", (year, ctx.run_id))
+            except Exception:  # noqa: BLE001 – год нужен только окну «Скачать вручную», сбой загрузки важнее
+                pass
+            if kind == "blocked":
+                raise SourceUnavailable(f"{year} – Данные не доступны. Попробуйте скачать вручную. Сайт Минобрнауки "
+                                        f"вместо файла «{file_name}» вернул страницу ограничения доступа ({problem})",
+                                        kind=kind)
             # Страница не сохраняется в файлы источника, по ней ошибка разбора архива была бы непонятной
             raise SourceUnavailable(f"{year} – {problem}. Возможно, на сайте Минобрнауки идут технические работы "
-                                    f"или файл перенесён. Повторите загрузку позже", kind=problem_kind(response))
+                                    f"или файл перенесён. Повторите загрузку позже", kind=kind)
         content = response.content
         ctx.info(f"{year} – скачан {file_name}, {len(content) / 1_048_576:.1f} МБ за {time.monotonic() - started:.1f} с")
         self._process_archive(ctx, year, url, file_name, content, force)
+
+    def _load_upload(self, ctx: RunContext) -> None:
+        """Свод, который инженер скачал сам и загрузил кнопкой «Скачать вручную». Дальше тот же путь, что
+        у скачанного архива – сырой слой с контрольной суммой, разбор, проверки качества, витрины."""
+        year = ctx.params["years"][0]
+        path = upload_path(ctx.params["upload"])
+        file_name = ctx.params.get("file_name") or path.name
+        content = path.read_bytes()
+        ctx.progress.begin_files(len(content))
+        ctx.progress.local(len(content))
+        ctx.info(f"{year} – свод из файла «{file_name}», загружен вручную, {len(content) / 1_048_576:.1f} МБ")
+        self._process_archive(ctx, year, f"upload:{file_name}", file_name, content,
+                              force=bool(ctx.params.get("force")), expected_year=year)
+        path.unlink(missing_ok=True)
 
     def _reparse(self, ctx: RunContext) -> None:
         """Повторный разбор сохранённых архивов без обращения к сайту."""
@@ -200,7 +266,8 @@ class Minobr1PkSource(Source):
                 continue
             self._process_archive(ctx, row["year"], row["url"], row["file_name"], path.read_bytes(), force=True)
 
-    def _process_archive(self, ctx: RunContext, year: int, url: str, file_name: str, content: bytes, force: bool) -> None:
+    def _process_archive(self, ctx: RunContext, year: int, url: str, file_name: str, content: bytes, force: bool,
+                         expected_year: int | None = None) -> None:
         sha = hashlib.sha256(content).hexdigest()
         ctx.info(f"{year} – архив {file_name}, {len(content) / 1_048_576:.1f} МБ, SHA-256 {sha[:12]}…")
 
@@ -223,6 +290,8 @@ class Minobr1PkSource(Source):
         workbooks = self._parse_archive(ctx, year, content, file_name)
         if not workbooks:
             raise RuntimeError(f"{year} – в архиве не удалось разобрать ни одной книги")
+        if expected_year is not None:
+            check_year(expected_year, workbooks)
         ctx.info(f"{year} – разбор книг занял {time.monotonic() - started:.1f} с")
 
         started = time.monotonic()

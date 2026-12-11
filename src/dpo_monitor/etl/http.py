@@ -49,8 +49,12 @@ class SourceUnavailable(Exception):
 
 
 def problem_kind(response: httpx.Response) -> str:
-    """Вид сбоя для ответа, отклонённого not_a_file: страница вместо файла – технические работы или вход,
-    другие данные – изменился формат."""
+    """Вид сбоя для ответа, отклонённого not_a_file: переадресация на сайт ограничения доступа – данные
+    недоступны, страница вместо файла – технические работы или вход, другие данные – изменился формат."""
+    if response.history and response.url.host.startswith("noaccess."):
+        # Минобрнауки уводит запросы не из России на noaccess.minobrnauki.gov.ru со страницей «технические работы».
+        # Из России тот же адрес отдаёт файл (проверено 11.12.2026), повтор через несколько часов не поможет
+        return "blocked"
     return "maintenance" if re.match(r"\s*<", response.content[:200].decode("utf-8", errors="replace").lstrip("﻿")) \
         else "format"
 

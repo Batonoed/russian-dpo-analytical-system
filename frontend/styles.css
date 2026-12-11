@@ -324,3 +324,12 @@ th.clickable { cursor: pointer; user-select: none; }
 .inline-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; margin: 8px 0; }
 .inline-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
 .pk-years p { margin: 6px 0; }
+
+/* Окно «Скачать вручную» */
+.modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); display: flex; align-items: center; justify-content: center; z-index: 100; padding: 16px; }
+.modal { width: min(640px, 100%); max-height: 90vh; overflow: auto; margin: 0; }
+.modal-year { font-size: 20px; font-weight: 600; margin: 4px 0 8px; }
+.dropzone { display: flex; align-items: center; justify-content: center; text-align: center; min-height: 110px; border: 2px dashed var(--border); border-radius: var(--radius); padding: 16px; cursor: pointer; margin: 12px 0; }
+.dropzone input { display: none; }
+.dropzone.over { border-color: var(--accent); background: rgba(31, 111, 235, 0.08); }
+.dropzone.chosen { border-style: solid; border-color: var(--ok); }

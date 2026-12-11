@@ -1,4 +1,5 @@
-"""Загрузчик 1-ПК, после smoke_api и smoke_etl, нужна сеть.
+"""Загрузчик 1-ПК, после smoke_api и smoke_etl, нужна сеть и доступ к сайту Минобрнауки из России.
+За рубежом сайт данные не отдаёт, тогда свод загружается из файла – smoke_1pk_file.py.
 python tests/smoke_1pk.py http://127.0.0.1:8000
 """
 import sys
@@ -62,7 +63,7 @@ def start(params):
 
 
 r = start({"years": [1999]})
-check("год до 2019 отклонён сразу", r.status_code == 422 and "2019" in r.json()["detail"], r.text)
+check("год до 2014 отклонён сразу", r.status_code == 422 and "2014" in r.json()["detail"], r.text)
 r = start({"yers": [2024]})
 check("неизвестный параметр отклонён", r.status_code == 422 and "yers" in r.json()["detail"], r.text)
 r = start({"years": ["2024"]})
@@ -73,7 +74,7 @@ check("свода нет на сайте – ошибка с перечнем д
       and "на сайте Минобрнауки нет" in (r4["error_message"] or "") and "Доступны" in r4["error_message"], str(r4["error_message"]))
 
 years = eng.get("/api/etl/sources/minobr_1pk/years").json()
-check("годы сводов для вкладки «Источники»", years["min_year"] == 2019 and 2025 in [y["year"] for y in years["loaded"]]
+check("годы сводов для вкладки «Источники»", years["min_year"] == 2014 and 2025 in [y["year"] for y in years["loaded"]]
       and years["site_years"] and 2025 in years["site_years"], str(years)[:300])
 src = next(s for s in eng.get("/api/etl/sources").json() if s["code"] == "minobr_1pk")
 check("новый свод проверяется раз в месяц", src["schedule_cron"] == "0 6 1 * *", str(src["schedule_cron"]))
