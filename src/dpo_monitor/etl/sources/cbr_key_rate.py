@@ -52,10 +52,12 @@ def parse_key_rate(body: str) -> tuple[list[tuple[date, Decimal]], list[str]]:
 class CbrKeyRateSource(Source):
     code = "cbr_key_rate"
     name = "Ключевая ставка Банка России"
-    description = "Значения ключевой ставки по датам. Контекст спроса на дашборде, в модель прогноза не входит (на доступной истории давала ложную связь)."
+    description = "Ключевая ставка по датам."
+    notes = ("Значения ключевой ставки по датам. Контекст спроса на дашборде, в модель прогноза не входит (на "
+             "доступной истории давала ложную связь). Периодичность: ежедневно по рабочим дням.")
     access_method = "api"
     data_format = "xml"
-    update_frequency = "Ежедневно по рабочим дням"
+    update_frequency = "По рабочим дням"
     default_schedule = "30 16 * * 1-5"
 
     def run(self, ctx: RunContext) -> None:

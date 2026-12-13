@@ -167,7 +167,7 @@ export const LineageTab = {
         </div>
         <div class="card lineage-card">
           <div class="lineage-scroll"><div ref="chartEl" :style="{ width: size.width + 'px', height: size.height + 'px' }"></div></div>
-          <p class="hint">Щелчок по узлу выделяет цепочку. Для показателя и дашборда это все объекты, из которых он получен, для остальных узлов – откуда приходят и куда уходят данные. Повторный щелчок снимает выделение.</p>
+          <p class="hint">Щелчок по узлу выделяет цепочку.</p>
         </div>
         <div v-if="selected && byCode[selected]" class="dash-grid">
           <div class="card">

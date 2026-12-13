@@ -152,7 +152,8 @@ check("загрузка с неверным параметром заверши�
 ops = eng.get("/api/dashboards/ops", params={"days": 14}).json()
 check("сбой учтён в витрине загрузок по дням", sum(d["failed"] for d in ops["daily"]) == failed_before + 1)
 check("сбой в списке последних и в сообщениях", ops["problems"] and ops["problems"][0]["id"] == run_id
-      and any(a["level"] == "error" and a["area"] == "Загрузки" for a in ops["alerts"]))
+      and any(a["level"] == "error" and a["area"] == next(s["name"] for s in ops["sources"] if s["code"] == "cbr_key_rate")
+              for a in ops["alerts"]))
 cbr = next(s for s in ops["sources"] if s["code"] == "cbr_key_rate")
 check("последний запуск источника — ошибка, свежесть по последней успешной", cbr["last_run_status"] == "failed" and cbr["last_success_at"])
 

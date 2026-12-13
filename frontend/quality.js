@@ -1,6 +1,7 @@
 // Вкладки методиста. Проверки качества, карантин, версии бланка 1-ПК.
 import { ref, reactive, computed, onMounted } from '/static/vendor/vue.esm-browser.prod.js';
 import { api, formatDateTime } from '/static/api.js';
+import { Help } from '/static/ui.js';
 
 export const CHECK_TYPES = {
   completeness: 'Полнота', uniqueness: 'Уникальность', validity: 'Допустимость значений', type: 'Соответствие типов',
@@ -29,7 +30,7 @@ function num(value) {
 
 // Проверки качества
 export const QualityTab = {
-  components: { Badge },
+  components: { Badge, Help },
   setup() {
     const rules = ref([]);
     const runs = ref([]);
@@ -151,7 +152,7 @@ export const QualityTab = {
 
 // Карантин
 export const QuarantineTab = {
-  components: { Badge },
+  components: { Badge, Help },
   setup() {
     const data = ref({ items: [], counts: {}, rules: [], years: [], found: 0, has_more: false });
     const groups = ref([]);
@@ -285,8 +286,7 @@ export const QuarantineTab = {
   },
   template: `
     <section>
-      <div class="section-head"><h2>Карантин</h2><button @click="load">Обновить</button></div>
-      <p class="hint">Записи, не прошедшие проверки, не удаляются. Вакансии по правилам важности «ошибка» исключены из витрин до решения, по «предупреждениям» остаются в витринах и ждут разбора. Отклонённые исключаются всегда. Значения 1-ПК как официальная статистика используются, пока их не отклонили или не исправили.</p>
+      <div class="section-head"><h2>Карантин<Help text="Записи, не прошедшие проверки, не удаляются. Вакансии по правилам важности «ошибка» исключены из витрин до решения, по «предупреждениям» остаются в витринах и ждут разбора. Отклонённые исключаются всегда. Значения 1-ПК как официальная статистика используются, пока их не отклонили или не исправили." /></h2><button @click="load">Обновить</button></div>
       <p v-if="error" class="error">{{ error }}</p>
       <p v-if="notice" class="notice">{{ notice }}</p>
       <div class="filters">
@@ -308,13 +308,13 @@ export const QuarantineTab = {
       </div>
       <div v-if="filter.status === 'open' && (filter.rule || filter.year || filter.share) && data.found" class="card form-grid">
         <h3>Все открытые случаи отбора, {{ data.found }}</h3>
-        <p class="hint" style="grid-column: 1 / -1">Решение применяется ко всем случаям, подходящим под выбранные правило, год и расхождение, а не только к показанной странице.</p>
+        <p class="hint" style="grid-column: 1 / -1">Решение для всех {{ data.found }} случаев отбора.</p>
         <label style="grid-column: 1 / -1">Комментарий к решению<input v-model="filterForm.comment" placeholder="например, ошибка в опубликованном своде, исправить нельзя"></label>
         <div class="buttons"><button class="primary" @click="applyFilter('accept')">Принять все</button><button class="danger" @click="applyFilter('reject')">Отклонить все</button></div>
       </div>
       <div v-if="groups.length" class="card">
-        <h3>Причины открытых случаев</h3>
-        <p class="hint">Однотипные нарушения сведены по общей причине – графе бланка, работодателю, показателю. Группа разбирается одним решением. Графу, расхождение в которой является особенностью отчётности, а не ошибкой данных, методист исключает из контрольного соотношения.</p>
+        <h3>Причины открытых случаев<Help text="Однотипные нарушения сведены по общей причине: графе бланка, работодателю, показателю. Графу, расхождение в которой является особенностью отчётности, методист может исключить из контрольного соотношения." /></h3>
+          <p class="hint">Группа разбирается одним решением.</p>
         <div class="table-wrap">
           <table>
             <thead><tr><th>Правило</th><th>Причина</th><th>Открытых</th><th>Всего</th><th>Территорий</th><th>Годы</th><th>Наибольшее отклонение</th><th></th></tr></thead>
@@ -347,7 +347,7 @@ export const QuarantineTab = {
               <button class="danger" @click="applyGroup('reject')">Отклонить все</button>
               <button v-if="group.can_exclude" @click="excludeIndex">Исключить из соотношения</button>
             </div>
-            <p v-if="group.can_exclude" class="hint">Исключение снимает проверку этой графы по всем территориям и годам, открытые случаи по ней принимаются. Исключение видно в версиях бланка и отменяется там же, но ранее принятые случаи при отмене заново не открываются.</p>
+            <p v-if="group.can_exclude" class="hint">Графа исключается для всех лет и территорий. Отмена в «Версиях бланка».</p>
           </form>
         </div>
       </div>
@@ -394,7 +394,7 @@ export const QuarantineTab = {
             <dt>Значение сейчас</dt><dd>{{ num(selected.context.current_value) }}</dd>
             <dt v-if="selected.context.current_deviation !== null">Отклонение сейчас</dt><dd v-if="selected.context.current_deviation !== null">{{ num(selected.context.current_deviation) }}</dd>
           </template>
-          <dt>Данные записи</dt><dd class="details"><code>{{ JSON.stringify(selected.record_snapshot) }}</code></dd>
+          <dt>Данные записи</dt><dd><details class="more"><summary>Подробнее</summary><code class="details">{{ JSON.stringify(selected.record_snapshot) }}</code></details></dd>
           <dt>Правило</dt><dd>{{ selected.rule_description }}</dd>
           <template v-if="selected.decision_at">
             <dt>Решение</dt><dd>{{ selected.decision_login }}, {{ formatDateTime(selected.decision_at) }}</dd>
@@ -412,7 +412,7 @@ export const QuarantineTab = {
             <button v-if="selected.object_table === 'core.form_1pk_values'" @click="decide('correct')">Исправить</button>
             <button class="danger" @click="decide('reject')">Отклонить</button>
           </div>
-          <p class="hint">«Принять» – запись корректна (вакансия вернётся в витрины). «Отклонить» – запись ошибочна и исключается из витрин. Решение окончательное.</p>
+          <p class="hint">Принять: запись верна. Отклонить: запись исключается из витрин.</p>
         </form>
         <h3>История</h3>
         <div class="log"><div v-for="(h, i) in selected.history" :key="i">
@@ -425,6 +425,7 @@ export const QuarantineTab = {
 
 // Версии бланка
 export const FormVersionsTab = {
+  components: { Help },
   setup() {
     const versions = ref([]);
     const version = ref(null);
@@ -474,8 +475,8 @@ export const FormVersionsTab = {
   },
   template: `
     <section>
-      <h2>Версии бланка формы № 1-ПК</h2>
-      <p class="hint">Новая версия создаётся автоматически, когда при загрузке свода меняется состав разделов, строк или подписи граф. Значения прошлых лет остаются привязаны к своей версии. Контрольные соотношения извлекаются из подписей и исполняются как проверки качества.</p>
+      <h2>Версии бланка формы № 1-ПК<Help text="Новая версия создаётся автоматически, когда при загрузке свода меняется состав разделов, строк или подписи граф. Значения прошлых лет остаются привязаны к своей версии. Контрольные соотношения извлекаются из подписей и исполняются как проверки качества." /></h2>
+      <p class="hint">Версия создаётся сама при изменении бланка.</p>
       <p v-if="error" class="error">{{ error }}</p>
       <div class="table-wrap">
         <table><thead><tr><th>Версия</th><th>Годы</th><th>Разделов</th><th>Строк</th><th>Граф</th><th>Контрольных соотношений</th><th>Сводов</th><th>Утверждена</th></tr></thead>

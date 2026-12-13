@@ -86,6 +86,7 @@ def list_sources(user: CurrentUser = Depends(engineer)) -> list[dict]:
     for row in rows:
         row["failure"] = notices.get(row["code"])
         row["implemented"] = service.runner is not None and row["code"] in service.runner.sources
+        row["notes"] = getattr(service.runner.sources.get(row["code"]), "notes", "") if row["implemented"] else ""
         row["next_run_at"] = service.scheduler.next_run(row["code"]) if service.scheduler else None
         row["auto_check"] = service.scheduler.auto_check(row["code"]) if service.scheduler else None
     return rows

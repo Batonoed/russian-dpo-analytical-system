@@ -255,6 +255,7 @@ class Source(ABC):
     code: str
     name: str
     description: str
+    notes: str = ""  # подробности для подсказки «?» в таблице источников
     access_method: str
     data_format: str
     update_frequency: str

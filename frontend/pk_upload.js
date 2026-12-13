@@ -59,8 +59,6 @@ export const PkUploadDialog = {
       <div class="modal card" role="dialog" aria-modal="true">
         <div class="section-head"><h3>Скачать вручную</h3><button :disabled="busy" @click="$emit('close')">Закрыть</button></div>
         <p class="modal-year">Свод 1-ПК за {{ year }} год</p>
-        <p class="hint" v-if="runId">Год взят из загрузки №{{ runId }} (вкладка «ETL-конвейер»). Окно принимает свод только за {{ year }} год.</p>
-        <p class="hint" v-else>Год выбран в блоке «Своды 1-ПК по годам» на вкладке «Источники». Окно принимает свод только за {{ year }} год.</p>
         <ol class="hint">
           <li>Откройте страницу <a :href="PAGE_URL" target="_blank" rel="noopener">сводов 1-ПК Минобрнауки</a> и скачайте свод за {{ year }} год.
             Если страница не открывает файл, скачайте его с компьютера в России.</li>
@@ -71,8 +69,7 @@ export const PkUploadDialog = {
           <span v-if="file">{{ file.name }}, {{ size }}</span>
           <span v-else>Перетащите файл свода сюда или нажмите, чтобы выбрать</span>
         </label>
-        <p class="hint">Система проверит формат и год в заголовке книги, затем разберёт свод так же, как скачанный с сайта:
-          проверки качества, карантин, пересчёт витрин. Повторная загрузка того же файла дублей не создаёт.</p>
+        <p class="hint">Система проверит год и разберёт свод как обычную загрузку.</p>
         <p v-if="error" class="error">{{ error }}</p>
         <div class="buttons"><button class="primary" :disabled="!file || busy" @click="upload">{{ busy ? 'Загрузка файла…' : 'Загрузить свод' }}</button></div>
       </div>

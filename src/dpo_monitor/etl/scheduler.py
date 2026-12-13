@@ -186,12 +186,12 @@ class Scheduler:
                 plan = {"mode": "off"}
             last = runs[0]
             kind = kind_of(last)
+            year = upload_year(code, kind, last.get("params"))
             notices[code] = {
                 "run_id": last["id"], "kind": kind, "title": KINDS[kind]["title"], "action": KINDS[kind]["action"],
                 "error": last["error_message"], "finished_at": last["finished_at"], "retry_mode": plan["mode"],
                 "retry_at": plan.get("at"), "retry_attempt": plan.get("attempt"), "retry_max": plan.get("max"),
-                "message": engineer_message(names[code], kind, plan, self.next_run(code)),
-                "upload_year": upload_year(code, kind, last.get("params")),
+                "message": engineer_message(kind, plan, year), "upload_year": year,
             }
         return notices
 

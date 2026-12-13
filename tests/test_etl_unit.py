@@ -269,7 +269,7 @@ def test_pk_page_instead_of_archive_is_not_stored(monkeypatch, tmp_path):
     ctx = SimpleNamespace(http=make_client(maintenance_handler), info=lambda m: None)
     ctx.run_id = 1
     # Переадресация на noaccess.* – ограничение доступа (так Минобрнауки отвечает на запросы не из России)
-    with pytest.raises(SourceUnavailable, match=r"^2025 – Данные не доступны\. Попробуйте скачать вручную\. .*"
+    with pytest.raises(SourceUnavailable, match=r"^2025 – сайт Минобрнауки вместо файла .*"
                                                 r"переадресация на https://noaccess\.example\.test/maintenance/") as error:
         source._load_year(ctx, 2025, "https://example.test/upload/2026/04/Своды 1-ПК 2025.zip", force=False)
     assert error.value.kind == "blocked"
@@ -510,16 +510,15 @@ def test_failure_retry_plan_and_message():
 
     plan = retry_plan([run(), run("success", kind=None)], 6, 3)
     assert plan == {"mode": "retry", "at": finished + timedelta(hours=6), "attempt": 1, "max": 3}
-    assert engineer_message("Рынок труда (Росстат)", "missing", plan) == (
-        "Рынок труда (Росстат) – файла нет на сайте источника. Система повторит загрузку 11.11.2026 17:26 МСК "
-        "(повтор 1 из 3). Откройте страницу раздела источника и проверьте, опубликован ли файл. Если файл перенесён "
-        "в другой раздел, сообщите разработчику.")
+    assert engineer_message("missing", plan) == (
+        "Файл не найден. Файл не опубликован или перенесён. Система повторит загрузку 11.11.2026 17:26 МСК.")
     assert retry_plan([run()] * 4, 6, 3) == {"mode": "exhausted"}
     assert retry_plan([run(kind="format")], 6, 3) == {"mode": "no_retry"}
     assert retry_plan([run(trigger="manual")], 6, 3) == {"mode": "manual"}
     assert retry_plan([run("success")], 6, 3) is None
-    next_run = datetime(2026, 12, 1, 3, 0, tzinfo=timezone.utc)
-    assert "следующая загрузка по расписанию 01.12.2026 06:00 МСК" in engineer_message("1-ПК", "format", {"mode": "no_retry"}, next_run)
+    # без повтора – действие для инженера, три короткие фразы
+    assert engineer_message("format", {"mode": "no_retry"}) == (
+        "Файл не разобран. Изменился формат файла. Сообщите разработчику номер запуска.")
     # запуски до появления вида сбоя повторяются как раньше
     assert retry_plan([run(kind=None)], 6, 3)["mode"] == "retry"
 

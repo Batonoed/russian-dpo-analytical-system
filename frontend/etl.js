@@ -1,6 +1,7 @@
 // Вкладки инженера данных. Источники, конвейер, логи.
 import { ref, reactive, computed, onMounted, onUnmounted } from '/static/vendor/vue.esm-browser.prod.js';
-import { api, formatDateTime } from '/static/api.js';
+import { api, formatDateTime, formatMark } from '/static/api.js';
+import { Help } from '/static/ui.js';
 import { ForecastRunsCard } from '/static/forecast.js';
 import { PkUploadDialog } from '/static/pk_upload.js';
 
@@ -62,7 +63,7 @@ export const StatusBadge = {
 
 // Источники
 export const SourcesTab = {
-  components: { StatusBadge, PkUploadDialog },
+  components: { StatusBadge, PkUploadDialog, Help },
   setup() {
     const sources = ref([]);
     const error = ref('');
@@ -80,36 +81,36 @@ export const SourcesTab = {
     const paramsFor = ref(null);
     const run = (s, params = {}) => act(async () => {
       const { run_id } = await api('POST', `/api/etl/sources/${s.code}/runs`, { params });
-      notice.value = `Загрузка ${s.name} поставлена в очередь (запуск №${run_id}). Ход выполнения можно посмотреть на вкладке «ETL-конвейер».`;
+      notice.value = `Загрузка поставлена в очередь, запуск №${run_id}.`;
     });
     // Готовые варианты параметров запуска
     const PARAM_HINTS = {
       rosstat_labour: [
         { params: { force: true }, title: 'Разобрать книги Росстата повторно',
-          text: 'Когда файлы на сайте не менялись, но обновилась программа (исправлен разбор или справочник территорий). Без параметра неизменившийся файл пропускается.' },
+          text: 'Повторный разбор файла после обновления программы.' },
       ],
       trudvsem_vacancies: [
         { params: { import_dir: 'C:\\User Data\\Универ\\4-ый курс\\Проект\\dpo-monitor\\data\\collector\\trudvsem' }, title: 'Импорт файлов сборщика',
-          text: 'Загружает файлы, накопленные внешним сборщиком. Уже загруженные файлы пропускаются, поэтому папку можно указывать каждый раз целиком. Укажите путь к папке trudvsem со сборщиком.' },
+          text: 'Импорт файлов сборщика, загруженные пропускаются.' },
         { params: { full: true }, title: 'Полный срез',
-          text: 'Все опубликованные вакансии (около 5 часов). Нужен для закрытия исчезнувших вакансий. Сам выполняется раз в 30 дней.' },
+          text: 'Все вакансии портала, около 5 часов.' },
         { params: { date_from: '2026-09-16T10:00:00', date_to: '2026-09-16T11:00:00' }, title: 'Выборочное окно',
-          text: 'Вакансии, изменённые за указанный период (время UTC). Подходит для проверки и досборки. Метку загрузки не сдвигает.' },
+          text: 'Вакансии за период (UTC), метка не сдвигается.' },
         { params: { reclassify: true }, title: 'Пересчитать признаки',
-          text: 'Заново определяет требования ДПО и профобучения у всех загруженных вакансий, не обращаясь к порталу. После обновления словаря выполняется само при следующей загрузке.' },
+          text: 'Пересчёт признаков ДПО без обращения к порталу.' },
       ],
       minobr_1pk: [
         { params: { years: [2024, 2025] }, title: 'Своды за выбранные годы',
-          text: 'Без параметра загружается только последний опубликованный год. Доступны своды с 2014 года. Проще загрузить год в блоке «Своды 1-ПК по годам» под таблицей.' },
-        { params: { force: true }, title: 'Обработать архив повторно', text: 'Когда архив не менялся, но обновилась программа.' },
+          text: 'Своды за указанные годы.' },
+        { params: { force: true }, title: 'Обработать архив повторно', text: 'Повторный разбор архива после обновления программы.' },
       ],
       cbr_key_rate: [
         { params: { date_from: '2024-01-01', date_to: '2024-12-31' }, title: 'Перезагрузка периода',
-          text: 'Повторно получает ставку за указанные даты. Метку загрузки не сдвигает.' },
+          text: 'Ставка за указанные даты.' },
       ],
       prod_calendar: [
         { params: { years: [2026, 2027] }, title: 'Календарь выбранных лет',
-          text: 'Без параметра загружаются недостающие годы, текущий и следующий.' },
+          text: 'Недостающие, текущий и следующий годы.' },
       ],
     };
     const paramText = (params) => JSON.stringify(params);
@@ -152,7 +153,7 @@ export const SourcesTab = {
       for (let y = p.max_year; y >= p.min_year; y--) {
         const onSite = p.site_years ? p.site_years.includes(y) : null;
         list.push({ year: y, loaded: loaded.get(y) || null, onSite,
-                    label: `${y}${loaded.has(y) ? ' – загружен' : onSite === false ? ' – нет на сайте' : ''}` });
+                    label: `${y}${y <= 2017 ? ' (только РФ)' : ''}${loaded.has(y) ? ' – загружен' : onSite === false ? ' – нет на сайте' : ''}` });
       }
       return list;
     });
@@ -182,7 +183,7 @@ export const SourcesTab = {
           ? `Свод за ${year} год загружен. Новых значений ${r.records_inserted.toLocaleString('ru-RU')}, изменённых ${r.records_updated.toLocaleString('ru-RU')}. Витрины пересчитаны.`
           : `Свод за ${year} год уже загружен, архив на сайте не менялся.` };
       } else {
-        pkRun.value = { year, state: 'error', text: r.error_message || 'Загрузка завершилась ошибкой. Подробности на вкладке «ETL-конвейер».' };
+        pkRun.value = { year, state: 'error', text: `Свод 1-ПК за ${year} г. не загружен. ${r.error_title || 'Ошибка программы.'} Подробности в журнале загрузок.` };
       }
       loadPk();
       load();
@@ -201,7 +202,7 @@ export const SourcesTab = {
     onUnmounted(() => clearInterval(pkTimer));
 
     usePolling(load, 10000);
-    return { sources, error, notice, editing, run, toggle, startEdit, saveSchedule, formatDateTime, ACCESS,
+    return { sources, error, notice, editing, run, toggle, startEdit, saveSchedule, formatDateTime, formatMark, ACCESS,
              paramsFor, startParams, runWithParams, PARAM_HINTS, paramText,
              pk, pkYear, pkYears, pkRun, pkLoadedText, loadPkYear, pkUpload, openPkUpload, pkUploadStarted };
   },
@@ -216,7 +217,7 @@ export const SourcesTab = {
           <tbody>
             <template v-for="s in sources" :key="s.code">
             <tr :class="{ disabled: !s.is_enabled, 'has-failure': s.failure }">
-              <td class="col-source"><div>{{ s.name }}</div><div class="hint">{{ s.description }}</div></td>
+              <td class="col-source"><div>{{ s.name }}<Help v-if="s.notes" :text="s.notes" /></div><div class="hint">{{ s.description }}</div></td>
               <td class="col-access">{{ ACCESS[s.access_method] }}, {{ s.data_format.toUpperCase() }}<div class="hint">{{ s.update_frequency }}</div></td>
               <td class="nowrap">
                 <code v-if="s.schedule_cron">{{ s.schedule_cron }}</code><span v-else class="muted">{{ s.auto_check ? 'автоимпорт' : 'вручную' }}</span>
@@ -225,7 +226,7 @@ export const SourcesTab = {
                 <div class="hint" v-if="!s.is_enabled">источник отключён</div>
               </td>
               <td class="nowrap"><StatusBadge :status="s.last_status" /><div class="hint">{{ formatDateTime(s.last_finished_at) }}</div></td>
-              <td class="nowrap">{{ s.watermark || '–' }}</td>
+              <td class="nowrap">{{ formatMark(s.watermark) }}</td>
               <td class="actions">
                 <button class="primary" :disabled="!s.is_enabled || s.last_status === 'running' || s.last_status === 'queued'" @click="run(s)">Запустить</button>
                 <button :disabled="!s.is_enabled || s.last_status === 'running' || s.last_status === 'queued'" @click="startParams(s)" title="Запуск с параметрами">…</button>
@@ -236,8 +237,8 @@ export const SourcesTab = {
             <tr v-if="s.failure" class="failure-row">
               <td colspan="6">
                 <div class="failure-note" :class="s.failure.retry_mode === 'retry' ? 'lvl-warning' : 'lvl-error'">
-                  <div>{{ s.failure.message }}</div>
-                  <div class="hint details" v-if="s.failure.error">Запуск №{{ s.failure.run_id }}. {{ s.failure.error }}</div>
+                  <span>{{ s.failure.message }}</span>
+                  <button v-if="s.failure.upload_year" class="primary" @click="openPkUpload(s.failure.upload_year, s.failure.run_id)">Скачать вручную</button>
                 </div>
               </td>
             </tr>
@@ -247,22 +248,18 @@ export const SourcesTab = {
       </div>
       <div v-if="pk" class="card pk-years">
         <h3>Своды 1-ПК по годам</h3>
-        <p class="hint">Новый свод система проверяет сама раз в месяц. Свод за другой год можно загрузить здесь.
-          Доступны своды с {{ pk.min_year }} года. Своды 2014–2017 годов опубликованы только по Российской Федерации, без округов и субъектов.</p>
-        <p>Загружены своды за годы {{ pkLoadedText }}.
-          <span class="hint" v-if="pk.site_years">На сайте Минобрнауки при проверке {{ formatDateTime(pk.site_checked_at) }} найдены своды за {{ Math.min(...pk.site_years) }}–{{ Math.max(...pk.site_years) }} годы.</span></p>
+        <p class="hint">Новые своды система ищет сама раз в месяц.</p>
+        <p>Загружено: {{ pkLoadedText }}.<span v-if="pk.site_years"> На сайте: {{ Math.min(...pk.site_years) }}–{{ Math.max(...pk.site_years) }}.</span></p>
         <form class="inline-form" @submit.prevent="loadPkYear">
           <label>Год<select v-model.number="pkYear" :disabled="pkRun && pkRun.state === 'running'">
             <option v-for="y in pkYears" :key="y.year" :value="y.year">{{ y.label }}</option>
           </select></label>
           <button class="primary" :disabled="!pkYear || (pkRun && pkRun.state === 'running')">Загрузить свод</button>
         </form>
-        <p v-if="pkRun" :class="{ error: pkRun.state === 'error', notice: pkRun.state === 'done', hint: pkRun.state === 'running' }">{{ pkRun.text }}</p>
-        <div v-if="pk.blocked && pk.blocked.year && !(pkRun && pkRun.state === 'running')" class="notice-block">
-          <p class="error">Свод за {{ pk.blocked.year }} год: данные не доступны (загрузка №{{ pk.blocked.run_id }}). Попробуйте скачать вручную.</p>
-          <button class="primary" @click="openPkUpload(pk.blocked.year, pk.blocked.run_id)">Скачать вручную</button>
-        </div>
-        <button v-else-if="pkRun && pkRun.state === 'error' && pkRun.year" @click="openPkUpload(pkRun.year)">Скачать вручную</button>
+        <p v-if="pkRun && !(pkRun.state === 'error' && pk.blocked && pk.blocked.year === pkRun.year)"
+           :class="{ error: pkRun.state === 'error', notice: pkRun.state === 'done', hint: pkRun.state === 'running' }">{{ pkRun.text }}</p>
+        <button v-if="pkRun && pkRun.state === 'error' && pkRun.year && !(pk.blocked && pk.blocked.year === pkRun.year)"
+                @click="openPkUpload(pkRun.year)">Скачать вручную</button>
         <PkUploadDialog v-if="pkUpload" :year="pkUpload.year" :run-id="pkUpload.runId" @close="pkUpload = null" @started="pkUploadStarted" />
       </div>
       <form v-if="paramsFor" class="card form-grid" @submit.prevent="runWithParams">
@@ -274,14 +271,14 @@ export const SourcesTab = {
             <button type="button" @click="paramsFor.text = paramText(h.params); paramsFor.error = ''">Подставить</button>
           </div>
         </div>
-        <p v-else class="hint">Параметры для этого источника не предусмотрены. Запускайте кнопкой «Запустить».</p>
+        <p v-else class="hint">Параметров нет.</p>
         <p v-if="paramsFor.error" class="error">{{ paramsFor.error }}</p>
         <div class="buttons"><button class="primary">Запустить</button><button type="button" @click="paramsFor = null">Отмена</button></div>
       </form>
       <form v-if="editing" class="card form-grid" @submit.prevent="saveSchedule">
         <h3>Расписание «{{ editing.name }}»</h3>
         <label>Выражение cron<input v-model="editing.cron" placeholder="пусто, если только вручную"></label>
-        <p class="hint">Пять полей по порядку – минута, час, день месяца, месяц, день недели. Например, <code>30 16 * * 1-5</code> означает запуск в 16:30 по будням.</p>
+        <p class="hint">Минута, час, день, месяц, день недели. Пример: <code>30 16 * * 1-5</code>.</p>
         <div class="buttons"><button class="primary">Сохранить</button><button type="button" @click="editing = null">Отмена</button></div>
       </form>
     </section>`,
@@ -336,7 +333,7 @@ export const PipelineTab = {
       await load();
       open({ id: runId });
     }
-    return { runs, sources, filter, selected, error, load, open, cancel, summary, formatDateTime, formatDuration, formatBytes,
+    return { runs, sources, filter, selected, error, load, open, cancel, summary, formatDateTime, formatMark, formatDuration, formatBytes,
              formatSpeed, formatTotal, TRIGGER, STATUS, uploadYear, uploading, uploadStarted };
   },
   template: `
@@ -366,7 +363,7 @@ export const PipelineTab = {
               <td class="nowrap">{{ formatTotal(r) }}</td>
               <td>{{ r.records_received }}</td><td>{{ r.records_inserted }}</td><td>{{ r.records_updated }}</td><td>{{ r.records_rejected }}</td>
             </tr>
-            <tr v-if="!runs.length"><td colspan="13" class="muted">Запусков пока не было. Запустите загрузку на вкладке «Источники».</td></tr>
+            <tr v-if="!runs.length"><td colspan="13" class="muted">Запусков пока не было.</td></tr>
           </tbody>
         </table>
       </div>
@@ -381,12 +378,14 @@ export const PipelineTab = {
         </div>
         <dl class="props">
           <dt>Статус</dt><dd><StatusBadge :status="selected.status" :message="selected.error_message" /></dd>
-          <dt>Метка до / после</dt><dd>{{ selected.watermark_before || '–' }} → {{ selected.watermark_after || '–' }}</dd>
+          <dt>Метка до / после</dt><dd>{{ formatMark(selected.watermark_before) }} → {{ formatMark(selected.watermark_after) }}</dd>
           <dt>Без изменений</dt><dd>{{ selected.records_unchanged }}</dd>
           <dt v-if="Object.keys(selected.params).length">Параметры</dt><dd v-if="Object.keys(selected.params).length"><code>{{ JSON.stringify(selected.params) }}</code></dd>
           <dt v-if="selected.error_title">Причина</dt><dd v-if="selected.error_title">{{ selected.error_title }}</dd>
           <dt v-if="selected.error_action">Что делать</dt><dd v-if="selected.error_action">{{ selected.error_action }}</dd>
-          <dt v-if="selected.error_message">Ошибка</dt><dd v-if="selected.error_message" class="text-danger">{{ selected.error_message }}</dd>
+          <dt v-if="selected.error_message">Ошибка</dt><dd v-if="selected.error_message">
+            <span v-if="!selected.error_title" class="text-danger">{{ selected.error_message }}</span>
+            <details v-else class="more"><summary>Подробнее</summary><div class="details">{{ selected.error_message }}</div></details></dd>
         </dl>
         <div class="log">
           <div v-for="(l, i) in selected.log" :key="i" :class="'lvl-' + l.level"><span class="muted">{{ formatDateTime(l.logged_at) }}</span> {{ l.level }} {{ l.message }}</div>

@@ -31,11 +31,11 @@ const SetupView = {
     <div class="center-screen">
       <form class="card auth-card" @submit.prevent="submit">
         <h1>Первый запуск</h1>
-        <p class="muted">Создайте учётную запись администратора. Администратор управляет учётными записями остальных пользователей.</p>
+        <p class="muted">Создайте учётную запись администратора.</p>
         <label>Логин<input v-model.trim="form.login" autocomplete="username" required autofocus></label>
         <label>Пароль<input v-model="form.password" type="password" autocomplete="new-password" required></label>
         <label>Повторите пароль<input v-model="form.confirm" type="password" autocomplete="new-password" required></label>
-        <p class="hint">Логин – латинские буквы, цифры, «.», «-», «_». Пароль – не короче 8 символов, буквы и цифры.</p>
+        <p class="hint">Логин из латинских букв и цифр, пароль от 8 символов.</p>
         <p v-if="error" class="error">{{ error }}</p>
         <button class="primary" :disabled="busy">Создать и войти</button>
       </form>
@@ -231,7 +231,10 @@ const AuditTab = {
       try { rows.value = await api('GET', '/api/admin/audit?limit=300'); } catch (e) { error.value = e.message; }
     }
     onMounted(load);
-    return { rows, error, load, ACTIONS, objectLabel, formatDateTime, JSON };
+    // Подробности кратко: до трёх полей, полный JSON по «Подробнее»
+    const brief = (d) => Object.entries(d || {}).slice(0, 3)
+      .map(([k, v]) => `${k}: ${typeof v === 'object' && v !== null ? JSON.stringify(v) : v}`).join(', ').slice(0, 90);
+    return { rows, error, load, ACTIONS, objectLabel, formatDateTime, JSON, brief };
   },
   template: `
     <section>
@@ -246,7 +249,7 @@ const AuditTab = {
               <td>{{ r.user_login || '–' }}</td>
               <td>{{ ACTIONS[r.action] || r.action }}</td>
               <td>{{ objectLabel(r) }}</td>
-              <td class="details">{{ Object.keys(r.details).length ? JSON.stringify(r.details) : '' }}</td>
+              <td class="details"><details v-if="Object.keys(r.details).length" class="more"><summary>{{ brief(r.details) }}</summary><div>{{ JSON.stringify(r.details) }}</div></details></td>
               <td>{{ r.client_ip }}</td>
             </tr>
           </tbody>
@@ -279,7 +282,7 @@ const SettingsTab = {
         <h3>Доступ к системе</h3>
         <label class="checkbox"><input type="radio" value="local" v-model="mode"> Только с этого компьютера</label>
         <label class="checkbox"><input type="radio" value="lan" v-model="mode"> Из локальной сети (компьютер работает как сервер)</label>
-        <p class="hint">В режиме локальной сети адреса для подключения выводятся в окне запуска системы. Брандмауэр может запросить разрешение.</p>
+        <p class="hint">Адреса для подключения показаны в окне запуска.</p>
         <p v-if="error" class="error">{{ error }}</p>
         <p v-if="notice" class="notice">{{ notice }}</p>
         <div class="buttons"><button class="primary">Сохранить</button></div>

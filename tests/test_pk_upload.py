@@ -45,8 +45,8 @@ def test_blocked_is_not_retried():
     assert KINDS["blocked"]["retry"] is False
     plan = retry_plan([run], after_hours=6, max_retries=3)
     assert plan == {"mode": "no_retry"}
-    message = engineer_message("Своды формы № 1-ПК", "blocked", plan)
-    assert "данные не доступны" in message and "скачать вручную" in message.lower()
+    assert engineer_message("blocked", plan, 2025) == (
+        "Свод 1-ПК за 2025 г. не загружен. Сайт закрыл доступ к файлу. Скачайте свод вручную.")
 
 
 def test_old_runs_recognised_by_text():

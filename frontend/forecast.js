@@ -1,6 +1,7 @@
 // Вкладка аналитика «Прогноз» и журнал расчётов прогноза для инженера.
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from '/static/vendor/vue.esm-browser.prod.js';
 import { api, formatDateTime } from '/static/api.js';
+import { Help } from '/static/ui.js';
 import { themeColors, useChart } from '/static/charts.js';
 
 const MODEL_COLORS = { naive: '#a0a7b4', seasonal_naive: '#8a94a6', sarimax: '#1f6feb', sarimax_m: '#1f6feb',
@@ -18,6 +19,7 @@ function pct(value) {
   return `${n > 0 ? '+' : ''}${n.toFixed(1)} %`;
 }
 export const ForecastTab = {
+  components: { Help },
   setup() {
     const data = ref(null);
     const target = ref((() => { try { return localStorage.getItem('dpo.forecast.target') || ''; } catch { return ''; } })());
@@ -202,10 +204,7 @@ export const ForecastTab = {
           </div>
         </div>
         <div class="card"><div ref="chartEl" class="chart"></div>
-          <p class="hint">Расчёт от {{ formatDateTime(data.run.finished_at) }}. Источник – {{ data.target.source }}, единица измерения – {{ data.target.unit }}.
-            Интервал построен по относительным ошибкам выбранной модели на проверке, «попадание» – доля прошедших дней, оказавшихся внутри интервала прогноза, сделанного до них.
-            <template v-if="!isMonthly && data.collection_start_day">Дни до {{ data.collection_start_day }} восстановлены по кривой дожития вакансий,
-            потому что в первом полном срезе закрытые вакансии уже отсутствовали. Пунктир – то, что наблюдалось в срезе.</template></p>
+          <p class="hint">Расчёт от {{ formatDateTime(data.run.finished_at) }}.<template v-if="!isMonthly && data.collection_start_day"> Пунктир: наблюдения среза.</template><Help :text="'Источник: ' + data.target.source + ', единица измерения: ' + data.target.unit + '. Интервал построен по относительным ошибкам выбранной модели на проверке. Попадание означает долю прошедших дней внутри интервала прогноза, сделанного до них.' + (!isMonthly && data.collection_start_day ? ' Дни до ' + data.collection_start_day + ' восстановлены по кривой дожития вакансий, потому что в первом полном срезе закрытые вакансии уже отсутствовали.' : '')" /></p>
         </div>
         <h3>Качество моделей на проверке ({{ data.run.backtest_origins }} точек отсчёта, горизонт {{ horizonTitle }})</h3>
         <div class="table-wrap">
@@ -283,7 +282,7 @@ export const ForecastRunsCard = {
           <button class="primary" :disabled="running" @click="start">{{ running ? 'Рассчитывается…' : 'Пересчитать прогноз' }}</button>
         </div>
       </div>
-      <p class="hint">Прогноз вакансий пересчитывается после каждой успешной загрузки «Работы России», показатели рынка труда – после загрузки Росстата.</p>
+      <p class="hint">Пересчёт после загрузок вакансий и Росстата.</p>
       <p v-if="error" class="error">{{ error }}</p><p v-if="notice" class="notice">{{ notice }}</p>
       <div class="table-wrap"><table>
         <thead><tr><th>№</th><th>Показатель</th><th>Повод</th><th>Статус</th><th>Начало</th><th>Длительность</th><th>Рядов</th><th>Факт до</th><th>Модель</th><th>Итог</th></tr></thead>

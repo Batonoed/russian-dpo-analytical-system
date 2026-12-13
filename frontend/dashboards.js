@@ -4,6 +4,7 @@ import { api, formatDateTime } from '/static/api.js';
 import { themeColors, useChart, axisStyle, num, percent, change, formatDate, shortDate, bytes, hours } from '/static/charts.js';
 import { StatusBadge, formatDuration } from '/static/etl.js';
 import { PkUploadDialog } from '/static/pk_upload.js';
+import { Help } from '/static/ui.js';
 
 const FORECAST_COLOR = '#d97706';
 // Сокращения видов требований для оси графика
@@ -15,6 +16,7 @@ const SOURCE_COLORS = ['#1f6feb', '#2e7d32', '#8e44ad', '#d97706', '#0f9aa8', '#
 
 // Предметный дашборд
 export const SubjectDashboardTab = {
+  components: { Help },
   setup() {
     const territory = ref((() => { try { return localStorage.getItem('dpo.subject.territory') || 'RU'; } catch { return 'RU'; } })());
     const weeks = ref(26);
@@ -350,8 +352,7 @@ export const SubjectDashboardTab = {
         <div class="card">
           <h3>Новые вакансии с требованием ДПО по неделям</h3>
           <div ref="trendEl" class="chart"></div>
-          <p class="hint">Неделя равна 7 дням, последняя заканчивается последним полным днём публикаций ({{ formatDate(data.state.vacancies_last_complete_day) }}).
-            <template v-if="data.forecast">Прогноз показан по выбранной модели расчёта от {{ formatDateTime(data.forecast.finished_at) }}, подробности на вкладке «Прогноз».</template></p>
+          <p class="hint">Недели по {{ formatDate(data.state.vacancies_last_complete_day) }}.<template v-if="data.forecast"> Прогноз от {{ formatDateTime(data.forecast.finished_at) }}.</template><Help text="Неделя равна 7 дням, последняя заканчивается последним полным днём публикаций. Прогноз показан по выбранной модели, подробности на вкладке «Прогноз»." /></p>
         </div>
 
         <div class="section-head wrap">
@@ -367,11 +368,7 @@ export const SubjectDashboardTab = {
             <ul class="abbr-list">
               <li v-for="r in data.breakdown.requirements" :key="r.code"><b :class="r.feature">{{ REQUIREMENT_ABBR[r.code] }}</b> – {{ r.name }}</li>
             </ul>
-            <p class="hint chart-note">С {{ formatDate(data.breakdown.from) }} по {{ formatDate(data.breakdown.to) }} вакансий с требованием ДПО {{ num(data.breakdown.totals.dpo) }}
-              ({{ percent(data.breakdown.totals.vacancies ? data.breakdown.totals.dpo / data.breakdown.totals.vacancies : null) }} всех),
-              с требованием профобучения или допуска {{ num(data.breakdown.totals.training) }}. Синим отмечено ДПО, фиолетовым профобучение и допуски.
-              Вакансия с несколькими требованиями учитывается по каждому. По проверке разметкой точность видов ДПО 91–100 %, кроме повышения квалификации (67 %).
-              Точность видов профобучения 47–86 %, словарь находит примерно половину таких вакансий.</p>
+            <p class="hint chart-note">С {{ formatDate(data.breakdown.from) }} по {{ formatDate(data.breakdown.to) }}: ДПО {{ num(data.breakdown.totals.dpo) }} ({{ percent(data.breakdown.totals.vacancies ? data.breakdown.totals.dpo / data.breakdown.totals.vacancies : null) }}), профобучение {{ num(data.breakdown.totals.training) }}.<Help text="Синим отмечено ДПО, фиолетовым профобучение и допуски. Вакансия с несколькими требованиями учитывается по каждому. По проверке разметкой точность видов ДПО 91–100 %, кроме повышения квалификации (67 %). Точность видов профобучения 47–86 %, словарь находит примерно половину таких вакансий." /></p>
           </div>
           <div class="card">
             <div class="section-head"><h3>Профессии</h3>
@@ -398,8 +395,7 @@ export const SubjectDashboardTab = {
               </table>
             </div>
             <p class="hint" v-else>Нет вакансий с таким требованием за период.</p>
-            <p class="hint chart-note">Профессия берётся из типовой должности портала. Если она не указана, используется название вакансии без разряда, ставки и уточнений в скобках.
-              Доля считается от вакансий с требованием {{ profFeature === 'dpo' ? 'ДПО' : 'профобучения или допуска' }} на территории за период.</p>
+            <p class="hint chart-note">Доля от вакансий с этим требованием на территории.<Help text="Профессия берётся из типовой должности портала. Если она не указана, используется название вакансии без разряда, ставки и уточнений в скобках." /></p>
           </div>
         </div>
 
@@ -420,9 +416,7 @@ export const SubjectDashboardTab = {
               </table>
             </div>
             <p class="hint" v-else>Для территории нет профессий, где за год набралось хотя бы по 10 вакансий с требованием ДПО и без требований обучения.</p>
-            <p class="hint chart-note" v-if="premiumRows.length">Сравниваются медианные зарплаты вакансий одной профессии за год – с требованием ДПО и без требований обучения вообще.
-              Зарплата берётся как середина вилки. Показаны профессии с наибольшей и наименьшей разницей, в каждой группе не менее 10 вакансий.
-              Сравнение описательное. Оно не доказывает, что надбавку даёт само обучение – работодатели, требующие ДПО, отличаются и другим.</p>
+            <p class="hint chart-note" v-if="premiumRows.length">Медианы зарплат одной профессии с ДПО и без требований.<Help text="Зарплата берётся как середина вилки. Показаны профессии с наибольшей и наименьшей разницей, в каждой группе не менее 10 вакансий за год. Сравнение описательное. Оно не доказывает, что надбавку даёт само обучение: работодатели, требующие ДПО, отличаются и другим." /></p>
           </div>
           <div class="card">
             <h3>Сигналы об аномалиях спроса</h3>
@@ -442,8 +436,7 @@ export const SubjectDashboardTab = {
             </div>
             <p class="hint" v-else-if="data.anomalies.checked_days">За последние {{ data.anomalies.checked_days }} дней спрос не выходил за интервал прогноза.</p>
             <p class="hint" v-else>Сравнивать пока не с чем. Сигналы появятся, когда прогноз будет построен и пройдёт хотя бы один день после него.</p>
-            <p class="hint chart-note" v-if="data.anomalies.checked_days">Факт каждого дня сравнивается с интервалом прогноза, построенного до этого дня. Проверено дней {{ data.anomalies.checked_days }},
-              вне интервала {{ data.anomalies.items.length }}. День вне интервала – повод разобраться (крупный работодатель, кампания найма, сбой загрузки), а не ошибка системы.</p>
+            <p class="hint chart-note" v-if="data.anomalies.checked_days">Проверено дней {{ data.anomalies.checked_days }}, вне интервала {{ data.anomalies.items.length }}.<Help text="Факт каждого дня сравнивается с интервалом прогноза, построенного до этого дня. День вне интервала означает повод разобраться (крупный работодатель, кампания найма, сбой загрузки), а не ошибку системы." /></p>
           </div>
         </div>
 
@@ -454,10 +447,8 @@ export const SubjectDashboardTab = {
             <ul class="abbr-list" v-if="coverageLegend.length">
               <li v-for="r in coverageLegend" :key="r.okved_section"><b>{{ r.okved_section }}</b> – {{ r.name.charAt(0).toUpperCase() + r.name.slice(1) }}</li>
             </ul>
-            <p class="hint chart-note" v-if="data.coverage.length">Показано число обученных по 1-ПК на одну ДПО-вакансию относительно типичного субъекта (медианы субъектов) в том же разделе.
-              ×1 означает уровень типичного субъекта, ÷2 вдвое меньше. Учитываются разделы, где за год не менее {{ data.state.coverage_min_vacancies || 30 }} ДПО-вакансий
-              и таких субъектов по России не менее 5. Сверху разделы с наибольшим спросом.</p>
-            <p class="hint" v-else-if="data.territory.kind === 'country'">Обеспеченность сравнивает субъекты и округа между собой, для России в целом не рассчитывается. Выберите территорию в списке или в таблице.</p>
+            <p class="hint chart-note" v-if="data.coverage.length">Обученные на одну ДПО-вакансию, ×1 у типичного субъекта.<Help :text="'Число обученных по 1-ПК на одну ДПО-вакансию сравнивается с типичным субъектом (медианой субъектов) в том же разделе. ÷2 означает вдвое меньше. Учитываются разделы, где за год не менее ' + (data.state.coverage_min_vacancies || 30) + ' ДПО-вакансий и таких субъектов по России не менее 5. Сверху разделы с наибольшим спросом.'" /></p>
+            <p class="hint" v-else-if="data.territory.kind === 'country'">Для России не считается, выберите территорию.</p>
             <p class="hint" v-else>Для территории нет разделов с достаточным числом ДПО-вакансий или данных 1-ПК.</p>
           </div>
           <div class="card rating">
@@ -492,9 +483,7 @@ export const SubjectDashboardTab = {
                 </tbody>
               </table>
             </div>
-            <p class="hint chart-note">Щелчок по строке открывает территорию. Обеспеченность показана в разделе «{{ sectionName }}».
-              Красным отмечены территории, где она ниже типичного субъекта более чем на 20 %, зелёным – выше.
-              Прочерк означает, что в разделе за год меньше {{ data.state.coverage_min_vacancies || 30 }} ДПО-вакансий.</p>
+            <p class="hint chart-note">Красный: ниже типичного более чем на 20 %, зелёный: выше.<Help :text="'Щелчок по строке открывает территорию. Обеспеченность показана в разделе «' + sectionName + '». Прочерк означает, что в разделе за год меньше ' + (data.state.coverage_min_vacancies || 30) + ' ДПО-вакансий.'" /></p>
           </div>
         </div>
 
@@ -504,17 +493,15 @@ export const SubjectDashboardTab = {
           <ul class="abbr-list columns" v-if="okvedLegend.length">
             <li v-for="r in okvedLegend" :key="r.okved_row_no"><b>{{ r.okved_section }}</b> – {{ r.name.charAt(0).toUpperCase() + r.name.slice(1) }}</li>
           </ul>
-          <p class="hint chart-note" v-if="data.index">Спрос – ДПО-вакансии с {{ formatDate(data.index.demand_from) }} по {{ formatDate(data.index.demand_to) }},
-            обучение – свод 1-ПК за {{ data.index.training_year }} год (программы повышения квалификации и переподготовки).
-            Различие структур {{ data.index.mismatch_index === null ? '–' : num(data.index.mismatch_index, 2) }} (0 означает полное совпадение, 1 означает, что структуры не пересекаются).
-            Доли разделов отражают прежде всего практику составления вакансий. В здравоохранении требование аккредитации указывается почти всегда, в других отраслях требование ДПО пишут редко.</p>
+          <p class="hint chart-note" v-if="data.index">Различие структур {{ data.index.mismatch_index === null ? '–' : num(data.index.mismatch_index, 2) }} (0 совпадают, 1 не пересекаются).<Help :text="'Спрос: ДПО-вакансии с ' + formatDate(data.index.demand_from) + ' по ' + formatDate(data.index.demand_to) + '. Обучение: свод 1-ПК за ' + data.index.training_year + ' год (повышение квалификации и переподготовка). Доли разделов отражают прежде всего практику составления вакансий. В здравоохранении требование аккредитации указывается почти всегда, в других отраслях требование ДПО пишут редко.'" /></p>
           <p class="hint" v-else>Нет данных 1-ПК для территории.</p>
         </div>
 
+        <p class="hint">Вакансии по {{ formatDate(data.state.vacancies_last_complete_day) }}, 1-ПК за {{ data.state.training_year || '–' }} г. Витрины обновлены {{ formatDateTime(data.refreshed_at) }}.</p>
         <details class="card">
-          <summary>Источники, периоды и ограничения</summary>
-          <p>Вакансии взяты с портала «Работа России» по последний полный день публикаций {{ formatDate(data.state.vacancies_last_complete_day) }}. Повторные публикации и неподтверждённые нарушения исключены.
-            Обучение взято из свода 1-ПК Минобрнауки за {{ data.state.training_year || '–' }} год. Витрины обновлены {{ formatDateTime(data.refreshed_at) }}.</p>
+          <summary>Методика</summary>
+          <p>Повторные публикации и неподтверждённые нарушения из витрин исключены.</p>
+          
           <p><b>Обеспеченность обучением</b> – число обученных по 1-ПК на одну ДПО-вакансию за год в субъекте (округе), делённое на то же число у типичного субъекта (медианы субъектов) в том же разделе ОКВЭД.
             Сравнение внутри раздела корректно, потому что практика указывать требование ДПО в вакансиях одинакова для всех субъектов. Показатель устойчив к сопоставлению сфер вакансий с ОКВЭД, окну спроса и правилам словаря, это проверено.
             База сравнения – типичный субъект, а не Россия в целом. 1-ПК учитывает обучение по месту отчитывающейся организации, и головные организации в Москве отчитываются за работников по всей стране.</p>
@@ -522,7 +509,6 @@ export const SubjectDashboardTab = {
             Около 80 % ДПО-вакансий приходится на здравоохранение, поэтому показатель отражает в основном долю медицины в спросе, а не нехватку обучения.</p>
           <p><b>Ограничение данных.</b> История вакансий до начала ежедневного сбора (16.09.2026) восстановлена по дате публикации вакансий из первого среза и занижена тем сильнее, чем дальше в прошлое.
             Поэтому рост к прошлым периодам сейчас завышен. Сравнения станут точными по мере накопления ежедневного сбора, для 28-дневных периодов к ноябрю.</p>
-          <p>Происхождение каждого показателя можно посмотреть на вкладке «Происхождение показателей».</p>
         </details>
       </template>
     </section>`,
@@ -548,7 +534,7 @@ function readDismissed() {
 }
 
 export const OpsDashboardTab = {
-  components: { StatusBadge, PkUploadDialog },
+  components: { StatusBadge, PkUploadDialog, Help },
   setup() {
     const days = ref(30);
     const data = ref(null);
@@ -691,7 +677,7 @@ export const OpsDashboardTab = {
             <div>
               <h3>Уведомления<span v-if="visibleAlerts.length" class="count-badge">{{ visibleAlerts.length }}</span></h3>
               <div class="hint"><span :class="'notices-state notices-state-' + status">{{ NOTICE_STATUS[status] }}</span>
-                · обновлено {{ formatDateTime(data.generated_at) }}, автообновление раз в 30 с</div>
+                · обновлено {{ formatDateTime(data.generated_at) }}</div>
             </div>
             <div class="notices-actions">
               <button @click="refreshNow" title="Запросить уведомления сейчас, скрытые останутся скрытыми">Актуализировать</button>
@@ -713,8 +699,8 @@ export const OpsDashboardTab = {
           </ul>
           <PkUploadDialog v-if="pkUpload" :year="pkUpload.year" :run-id="pkUpload.run_id" @close="pkUpload = null" @started="pkUploadStarted" />
           <p v-if="pkUploadNote" class="notice">{{ pkUploadNote }}</p>
-          <p v-else-if="hiddenCount" class="muted notices-empty">Все уведомления скрыты. Кнопка «Восстановить» вернёт их.</p>
-          <p v-else class="muted notices-empty">Источники свежие, сбоев за сутки нет, нарушений правил уровня «ошибка» нет.</p>
+          <p v-else-if="hiddenCount" class="muted notices-empty">Все уведомления скрыты.</p>
+          <p v-else-if="!visibleAlerts.length" class="muted notices-empty">Сбоев и нарушений нет.</p>
         </div>
 
         <div class="kpi-cards">
@@ -771,8 +757,7 @@ export const OpsDashboardTab = {
             </table>
           </div>
           <p class="hint" v-else>Журнал сборщика пока пуст.</p>
-          <p class="hint">Сборщик работает по заданию Планировщика Windows независимо от программы. Его файлы импортируются при запуске
-            программы и затем каждый час. Папка {{ data.collector.directory }}.</p>
+          <p class="hint">Файлы сборщика импортируются каждый час.<Help :text="'Сборщик работает по заданию Планировщика Windows независимо от программы. Файлы импортируются при запуске программы и затем каждый час. Папка ' + data.collector.directory + '.'" /></p>
         </div>
 
         <div class="dash-grid">
@@ -789,8 +774,7 @@ export const OpsDashboardTab = {
               <div class="kpi"><span class="text-danger">{{ data.quality.counts.failed }}</span>ошибок</div>
               <div class="kpi"><span>{{ data.quality.counts.skipped }}</span>пропущено</div>
             </div>
-            <p class="hint" v-if="data.quality.last_run">Последняя проверка {{ formatDateTime(data.quality.last_run.finished_at) }} (длительность {{ num(data.quality.last_run.duration_sec, 0) }} с),
-              новых случаев {{ data.quality.last_run.new_quarantine }}, устранено {{ data.quality.last_run.resolved_quarantine }}.</p>
+            <p class="hint" v-if="data.quality.last_run">Проверка {{ formatDateTime(data.quality.last_run.finished_at) }}, {{ num(data.quality.last_run.duration_sec, 0) }} с, новых случаев {{ data.quality.last_run.new_quarantine }}.</p>
             <div class="table-scroll short">
               <table class="compact">
                 <thead><tr><th>Правило</th><th>Итог</th><th class="num">Нарушений</th><th class="num">В карантине</th></tr></thead>
@@ -814,11 +798,10 @@ export const OpsDashboardTab = {
                   <option v-for="t in forecastTargets" :key="t.code" :value="t.code">{{ t.name }}</option>
                 </select></label>
             </div>
-            <p class="hint" v-if="lastForecast">Последний расчёт №{{ lastForecast.id }} {{ FORECAST_STATUS[lastForecast.status] }}, {{ formatDateTime(lastForecast.started_at) }},
-              длительность {{ formatDuration(lastForecast.duration_sec) }}<template v-if="lastForecast.series_count">, рядов {{ lastForecast.series_count }}</template><template v-if="lastForecast.last_actual_day">, факт по {{ formatDate(lastForecast.last_actual_day) }}</template>.</p>
+            <p class="hint" v-if="lastForecast">Расчёт №{{ lastForecast.id }} {{ FORECAST_STATUS[lastForecast.status] }} {{ formatDateTime(lastForecast.started_at) }} за {{ formatDuration(lastForecast.duration_sec) }}.<Help
+              :text="'Рядов ' + (lastForecast.series_count || '–') + (lastForecast.last_actual_day ? ', факт по ' + formatDate(lastForecast.last_actual_day) : '') + '. Рост WAPE выбранной модели от расчёта к расчёту говорит о деградации модели или изменении данных. WAPE сравнивается только внутри одного показателя.'" /></p>
             <p class="hint" v-else>Расчётов по этому показателю не было.</p>
             <div ref="forecastEl" class="chart short"></div>
-            <p class="hint">Рост WAPE выбранной модели от расчёта к расчёту говорит о деградации модели или изменении данных. WAPE сравнивается только внутри одного показателя.</p>
           </div>
         </div>
 
@@ -847,7 +830,7 @@ export const OpsDashboardTab = {
                 <tbody><tr v-for="t in data.storage.tables" :key="t.name"><td><code>{{ t.name }}</code></td><td class="num">{{ num(t.rows) }}</td><td class="num">{{ bytes(t.bytes) }}</td></tr></tbody>
               </table>
             </div>
-            <p class="hint" v-if="totals.avgRefreshMs !== null">Средняя длительность пересчёта витрин за последние {{ data.mart_refreshes.length }} раз – {{ num(totals.avgRefreshMs / 1000, 1) }} с.</p>
+            <p class="hint" v-if="totals.avgRefreshMs !== null">Пересчёт витрин в среднем {{ num(totals.avgRefreshMs / 1000, 1) }} с.</p>
           </div>
         </div>
       </template>

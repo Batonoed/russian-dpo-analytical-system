@@ -1,6 +1,7 @@
 // Вкладка методиста «Проверка словаря», слепая разметка выборки вакансий.
 import { ref, reactive, computed, onMounted, onUnmounted } from '/static/vendor/vue.esm-browser.prod.js';
 import { api, formatDateTime } from '/static/api.js';
+import { Help } from '/static/ui.js';
 
 const LABELS = [
   { code: 'dpo', title: 'ДПО', key: '1' },
@@ -36,6 +37,7 @@ function interval(pair) {
 }
 
 export const MarkerReviewTab = {
+  components: { Help },
   setup() {
     const rounds = ref([]);
     const opened = ref(null);
@@ -126,8 +128,8 @@ export const MarkerReviewTab = {
   },
   template: `
     <section>
-      <div class="section-head"><h2>Проверка словаря признаков</h2><button @click="load">Обновить</button></div>
-      <p class="hint">Признаки «требуется ДПО» и «требуется профобучение или допуск» система находит по словарю. Насколько он прав, показывает ручная разметка случайной выборки вакансий. Выборка стратифицированная – вакансии с каждым маркером, пограничные без признаков и случайные без признаков, поэтому оценка переносится на все вакансии с весами слоёв. Разметка слепая, решение словаря видно только после вашей метки.</p>
+      <div class="section-head"><h2>Проверка словаря признаков<Help text="Признаки «требуется ДПО» и «требуется профобучение или допуск» система находит по словарю. Насколько он прав, показывает ручная разметка случайной выборки вакансий. Выборка стратифицированная: вакансии с каждым маркером, пограничные и случайные без признаков, поэтому оценка переносится на все вакансии с весами слоёв. Разметка слепая, решение словаря видно только после вашей метки." /></h2><button @click="load">Обновить</button></div>
+      <p class="hint">Слепая проверка словаря на случайной выборке.</p>
       <p v-if="error" class="error">{{ error }}</p>
       <p v-if="notice" class="notice">{{ notice }}</p>
 
@@ -139,7 +141,7 @@ export const MarkerReviewTab = {
         </select></label>
         <button class="primary" :disabled="busy" @click="create">{{ busy ? 'Строится…' : 'Начать проверку' }}</button>
       </div>
-      <p class="hint">Выборка строится по всей базе вакансий и занимает до минуты. Вакансии прошлых раундов не повторяются: словарь мог настраиваться по ним, и оценка на тех же вакансиях была бы завышена.</p>
+      <p class="hint">Выборка строится до минуты.</p>
 
       <div class="table-wrap">
         <table>
@@ -166,7 +168,7 @@ export const MarkerReviewTab = {
             <button @click="opened = null; labeling = false">Закрыть</button>
           </div>
         </div>
-        <p>Размечено {{ progress.labelled }} из {{ progress.total }} ({{ share }} %). Словарь версии {{ opened.rules_version }}, размер совокупности {{ (opened.summary.population || 0).toLocaleString('ru-RU') }}.</p>
+        <p>Размечено {{ progress.labelled }} из {{ progress.total }} ({{ share }} %).<Help :text="'Словарь версии ' + opened.rules_version + ', размер совокупности ' + (opened.summary.population || 0).toLocaleString('ru-RU') + '.'" /></p>
 
         <div v-if="labeling && item" class="card">
           <div class="section-head"><h3>Строка {{ item.position }} из {{ progress.total }}</h3>
@@ -188,7 +190,7 @@ export const MarkerReviewTab = {
             <div class="buttons">
               <button v-for="l in LABELS" :key="l.code" :class="{ primary: l.code === 'dpo' }" :disabled="busy" @click="label(l.code)">{{ l.title }} ({{ l.key }})</button>
             </div>
-            <p class="hint">Метку можно выбрать клавишами 1–4. Порядок строк случайный, разметку можно прервать в любой момент – оценки считаются по размеченным строкам.</p>
+            <p class="hint">Метки: клавиши 1–4.</p>
           </form>
         </div>
         <p v-else-if="labeling" class="notice">Все строки выборки размечены. Завершите раунд, чтобы заморозить итог.</p>
@@ -204,7 +206,7 @@ export const MarkerReviewTab = {
             </tr></tbody>
           </table>
         </div>
-        <p v-if="opened.summary.counted" class="hint">Учтено меток {{ opened.summary.counted }}, «Неясно» – {{ opened.summary.unclear }}. Интервалы – бутстреп внутри слоёв, при малом числе меток они широкие.</p>
+        <p v-if="opened.summary.counted" class="hint">Учтено меток {{ opened.summary.counted }}, «Неясно» {{ opened.summary.unclear }}.<Help text="Интервалы построены бутстрепом внутри слоёв. При малом числе меток они широкие." /></p>
 
         <h3 v-if="opened.summary.markers && opened.summary.markers.length">Точность маркеров</h3>
         <div v-if="opened.summary.markers && opened.summary.markers.length" class="table-wrap">
@@ -228,7 +230,7 @@ export const MarkerReviewTab = {
             </tr></tbody>
           </table>
         </div>
-        <p v-if="opened.summary.mistakes && opened.summary.mistakes.length" class="hint">Это материал для правки словаря (<code>etl/vacancy_rules.py</code>). После правки увеличивается версия словаря, и загрузчик «Работы России» пересчитывает признаки уже загруженных вакансий.</p>
+        <p v-if="opened.summary.mistakes && opened.summary.mistakes.length" class="hint">Ошибки словаря для доработки.</p>
 
         <h3>Слои выборки</h3>
         <div class="table-wrap">
