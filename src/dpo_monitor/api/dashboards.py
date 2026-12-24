@@ -65,7 +65,8 @@ def _rating(conn, last_day, section: int | None) -> tuple[list[dict], list[dict]
                   g.log2_ratio::float8 as coverage_log2, g.trained_per_vacancy::float8 as trained_per_vacancy,
                   g.dpo_vacancies as coverage_vacancies, g.rank_in_section, (g.territory_code is not null and g.trained = 0) as coverage_zero,
                   j.log2_ratio::float8 as adj_log2, j.std_error::float8 as adj_error, (j.territory_code is not null and j.trained_avg = 0) as adj_zero,
-                  abs(j.log2_ratio) > 1.96 * j.std_error as adj_significant, j.check_log2::float8 as adj_check
+                  j.log2_low::float8 as adj_low, j.log2_high::float8 as adj_high,
+                  j.p_value < 0.05 as adj_significant, j.check_log2::float8 as adj_check
              from mart.dim_territory t
              left join cur c on c.territory_code = t.code
              left join prev p on p.territory_code = t.code
@@ -106,13 +107,20 @@ def _coverage_sections(conn, section: int | None) -> tuple[list[dict], int | Non
              from mart.training_coverage_adj""").fetchone()
     if not adjusted["cells"]:
         return sections, section, None
-    # Согласие рангов с расчётом по полным месяцам сбора в выбранном разделе
+    # Субъекты выбранного раздела, чьё отличие от типичного не объясняется погрешностью
+    significant = conn.execute(
+        """select count(*) as regions, count(*) filter (where p_value < 0.05 and log2_ratio < 0) as below,
+                  count(*) filter (where p_value < 0.05 and log2_ratio > 0) as above,
+                  count(*) filter (where p_adjusted < 0.05) as confirmed
+             from mart.training_coverage_adj where okved_row_no = %s""", (section,)).fetchone()
+    # Согласие рангов с расчётом по вакансиям за год в выбранном разделе
     check = conn.execute(
         """with r as (select check_from, check_to, rank() over (order by log2_ratio) as x, rank() over (order by check_log2) as y
                         from mart.training_coverage_adj where okved_row_no = %s and check_log2 is not null)
            select min(check_from) as check_from, max(check_to) as check_to, count(*) as regions, corr(x, y)::float8 as rank_corr
              from r""", (section,)).fetchone()
-    return sections, section, {**adjusted, "check": check if check["regions"] else None}
+    return sections, section, {**adjusted, "significant": significant if significant["regions"] else None,
+                               "check": check if check["regions"] else None}
 
 
 TOP_PROFESSIONS = 15
@@ -238,7 +246,8 @@ def subject(territory: str = "RU", weeks: int = Query(26, ge=8, le=104), section
                       g.trained_per_vacancy::float8 as trained_per_vacancy, g.base_per_vacancy::float8 as base_per_vacancy,
                       g.log2_ratio::float8 as log2_ratio, g.rank_in_section, g.regions_in_section,
                       j.log2_ratio::float8 as adj_log2, j.std_error::float8 as adj_error, j.trained_avg::float8 as adj_trained,
-                      abs(j.log2_ratio) > 1.96 * j.std_error as adj_significant, j.check_log2::float8 as adj_check,
+                      j.log2_low::float8 as adj_low, j.log2_high::float8 as adj_high,
+                      j.p_value < 0.05 as adj_significant, j.check_log2::float8 as adj_check,
                       j.demand_estimate::float8 as adj_demand, j.vacant_jobs::float8 as adj_vacant_jobs,
                       j.rank_in_section as adj_rank, j.regions_in_section as adj_regions
                  from mart.training_coverage g join mart.dim_okved o on o.row_no = g.okved_row_no

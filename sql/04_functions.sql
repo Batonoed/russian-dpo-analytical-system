@@ -96,3 +96,38 @@ language sql immutable as $$
                    '\s+', ' ', 'g'),
                    '[\s,.;:/–-]+$', ''), ' ,.;:/–-') as x) s;
 $$;
+
+-- Двусторонний p-уровень критерия Стьюдента, в PostgreSQL 16 этого распределения нет.
+-- p = 1 − ∫₀^θ cos^(ν−1) / ∫₀^(π/2) cos^(ν−1), θ = arctg(|t| / √ν), интегралы по формуле Симпсона
+create or replace function mart.student_p(p_t double precision, p_df double precision) returns double precision
+language sql immutable strict as $$
+    with bounds as (
+        -- От 1000 степеней свободы распределение неотличимо от нормального
+        select part, case part when 1 then atan(abs(p_t) / sqrt(df)) else pi() / 2 end as u, df - 1 as power
+          from (select least(greatest(p_df, 1), 1000) as df) x cross join generate_series(1, 2) part),
+    points as (
+        select part, u, power, case when i in (0, 400) then 1 when i % 2 = 1 then 4 else 2 end as weight,
+               ln(greatest(cos(u * i / 400), 1e-300)) as log_cos
+          from bounds cross join generate_series(0, 400) i),
+    areas as (
+        -- Исчезающе малые слагаемые отброшены, иначе exp завершается ошибкой
+        select part, u * sum(weight * exp(power * log_cos)) filter (where power * log_cos > -700) as area
+          from points group by part, u)
+    select greatest(0, 1 - max(area) filter (where part = 1) / max(area) filter (where part = 2)) from areas;
+$$;
+
+-- Критическое значение: при |t| больше него двусторонний p-уровень меньше p_alpha
+create or replace function mart.student_critical(p_alpha double precision, p_df double precision) returns double precision
+language plpgsql immutable strict as $$
+declare
+    v_low  double precision := 0;
+    v_high double precision := 100;
+    v_mid  double precision;
+begin
+    for i in 1..24 loop
+        v_mid := (v_low + v_high) / 2;
+        if mart.student_p(v_mid, p_df) > p_alpha then v_low := v_mid; else v_high := v_mid; end if;
+    end loop;
+    return (v_low + v_high) / 2;
+end;
+$$;

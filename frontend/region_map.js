@@ -19,17 +19,17 @@ export function coverageText(log2, zero = false) {
 export const coverageShort = (r) => r.coverage_zero ? '0' : r.coverage_log2 === null || r.coverage_log2 === undefined ? '–' : `×${num(2 ** r.coverage_log2, 2)}`;
 export const coverageClass = (v) => v === null || v === undefined ? '' : v < -0.263 ? 'text-danger' : v > 0.263 ? 'text-ok' : '';
 export const adjShort = (r) => r.adj_zero ? '0' : r.adj_log2 === null || r.adj_log2 === undefined ? '–' : `×${num(2 ** r.adj_log2, 2)}`;
-// Интервал 95 % в разах, ошибка дана в единицах log2
-export const adjInterval = (r) => r.adj_error === null || r.adj_error === undefined ? ''
-  : `от ×${num(2 ** (r.adj_log2 - 1.96 * r.adj_error), 2)} до ×${num(2 ** (r.adj_log2 + 1.96 * r.adj_error), 2)}`;
+// Интервал 95 % в разах, границы хранятся в единицах log2
+export const adjInterval = (r) => r.adj_low === null || r.adj_low === undefined ? ''
+  : `от ×${num(2 ** r.adj_low, 2)} до ×${num(2 ** r.adj_high, 2)}`;
 // Без цвета, если отличие от типичного субъекта в пределах погрешности
 export const adjClass = (r) => r.adj_significant === false ? 'muted' : coverageClass(r.adj_zero ? -99 : r.adj_log2);
 export const adjTitle = (r) => {
   if (r.adj_zero) return coverageText(null, true);
-  if (r.adj_log2 === null || r.adj_log2 === undefined) return 'Меньше 30 ДПО-вакансий за три квартала или нет данных Росстата';
+  if (r.adj_log2 === null || r.adj_log2 === undefined) return 'Мало ДПО-вакансий или нет данных Росстата';
   return (r.adj_significant === false ? 'Отличие от типичного субъекта в пределах погрешности' : coverageText(r.adj_log2))
-    + (r.adj_error ? `, интервал 95 % ${adjInterval(r)}` : '')
-    + (r.adj_check !== null && r.adj_check !== undefined ? `. По полным месяцам сбора ×${num(2 ** r.adj_check, 2)}` : '');
+    + (adjInterval(r) ? `, интервал 95 % ${adjInterval(r)}` : '')
+    + (r.adj_check !== null && r.adj_check !== undefined ? `. По вакансиям за год ×${num(2 ** r.adj_check, 2)}` : '');
 };
 
 // Шкала обеспеченности симметрична
@@ -134,7 +134,7 @@ export const RegionMap = {
       </div>
       <p v-if="error" class="error">{{ error }}</p>
       <div ref="el" class="chart map" :class="{ full }"></div>
-      <p class="hint chart-note"><template v-if="METRICS[metric].ratio">Раздел {{ sectionName }}. Красный – обучения меньше, чем у типичного субъекта, синий – больше.<template v-if="metric === 'adjusted'"> Штриховка – отличие в пределах погрешности.</template></template><template v-else>Чем темнее, тем больше.</template> Без заливки – нет данных.<Help text="Щелчок выбирает субъект, карту можно двигать мышью. Обеспеченность не рассчитывается, если ДПО-вакансий меньше 30 или нет свода 1-ПК. Федеральная территория «Сириус» есть только в таблице дашборда. Контуры – Natural Earth." /></p>
+      <p class="hint chart-note"><template v-if="METRICS[metric].ratio">Раздел {{ sectionName }}. Красный – обучения меньше, чем у типичного субъекта, синий – больше.<template v-if="metric === 'adjusted'"> Штриховка – отличие в пределах погрешности.</template></template><template v-else>Чем темнее, тем больше.</template> Без заливки – нет данных.<Help text="Щелчок выбирает субъект, карту можно двигать мышью. Обучение учтено там, где находится учебная организация, поэтому красный цвет означает нехватку местных программ, а не обученных работников. Обеспеченность не рассчитывается, если ДПО-вакансий меньше 30 или нет свода 1-ПК. Федеральная территория «Сириус» есть только в таблице дашборда. Контуры – Natural Earth." /></p>
     </div>`,
 };
 
@@ -192,10 +192,10 @@ export const RegionMapTab = {
               <template v-if="data.adjusted">
                 <dt>С поправкой на охват портала</dt>
                 <dd><b :class="adjClass(region)">{{ adjShort(region) }}</b>
-                  <div class="hint" v-if="region.adj_log2 !== null">{{ region.adj_significant === false ? 'отличие в пределах погрешности' : coverageText(region.adj_log2) }}<br>интервал 95 % {{ adjInterval(region) }}</div>
+                  <div class="hint" v-if="region.adj_log2 !== null">{{ region.adj_significant === false ? 'отличие в пределах погрешности' : coverageText(region.adj_log2) }}<template v-if="adjInterval(region)"><br>интервал 95 % {{ adjInterval(region) }}</template></div>
                   <div class="hint" v-else-if="!region.adj_zero">мало ДПО-вакансий или нет данных Росстата</div></dd>
                 <template v-if="region.adj_check !== null">
-                  <dt>То же по полным месяцам сбора</dt><dd>×{{ num(2 ** region.adj_check, 2) }}</dd>
+                  <dt>То же по вакансиям за год</dt><dd>×{{ num(2 ** region.adj_check, 2) }}</dd>
                 </template>
               </template>
             </dl>

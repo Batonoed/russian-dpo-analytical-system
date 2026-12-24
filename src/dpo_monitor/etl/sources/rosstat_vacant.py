@@ -2,7 +2,7 @@
 
 Срез на конец квартала (форма П-4, без субъектов малого предпринимательства). Нужен для обеспеченности
 обучением с поправкой на охват портала (mart.training_coverage_adj). Период значения – первый день квартала.
-Параметр years – список лет, без него загружаются текущий и предыдущий годы.
+Параметр years – список лет, без него загружаются четыре последних года.
 """
 from __future__ import annotations
 
@@ -21,6 +21,9 @@ GRID_URL = f"https://www.fedstat.ru/indicator/dataGrid.do?id={INDICATOR}"
 # Измерения показателя
 INDICATOR_DIM, UNIT, YEAR, PERIOD, OKVED, OKATO = "0", "30611", "3", "33560", "57940", "57831"
 QUARTERS = {"I квартал": 1, "II квартал": 4, "III квартал": 7, "IV квартал": 10}
+# Обеспеченность сравнивает обучение за три последних года 1-ПК с вакантными местами за те же годы.
+# Свод выходит за прошлый год, поэтому нужны ещё три года до текущего
+YEARS = 4
 SECTIONS = 21
 FIRST_ROW = 2  # строка раздела A в бланке 1-ПК
 # Опорные разделы для проверки порядка классификатора: номер от начала → слово в названии
@@ -62,6 +65,17 @@ def parse_filters(page: str) -> dict:
         return json.loads(re.sub(r",(\s*[}\]])", r"\1", "".join(parts)))
     except ValueError as exc:
         raise SourceUnavailable(f"Описание измерений на странице ЕМИСС не разобрано ({exc})", kind="format") from exc
+
+
+def load_years(available: list[int], chosen: list | None) -> list[int]:
+    """Годы загрузки, без выбора – YEARS последних."""
+    if not chosen:
+        return available[-YEARS:]
+    years = [int(year) for year in chosen]
+    if unknown := [year for year in years if year not in available]:
+        raise SourceUnavailable(f"В ЕМИСС нет данных за {', '.join(map(str, unknown))}, "
+                                f"есть {available[0]}–{available[-1]}", kind="params")
+    return years
 
 
 def section_rows(filters: dict) -> dict[str, tuple[int, str]]:
@@ -127,10 +141,7 @@ class RosstatVacantSource(Source):
         filters = parse_filters(page)
         sections = section_rows(filters)
         available = sorted(int(code) for code in filters[YEAR]["values"])
-        years = [int(year) for year in ctx.params.get("years") or available[-2:]]
-        if unknown_years := [year for year in years if year not in available]:
-            raise SourceUnavailable(f"В ЕМИСС нет данных за {', '.join(map(str, unknown_years))}, "
-                                    f"есть {available[0]}–{available[-1]}", kind="params")
+        years = load_years(available, ctx.params.get("years"))
         ctx.info(f"Показатель {INDICATOR}, годы {', '.join(map(str, years))}, разделов ОКВЭД {len(sections)}")
         response = ctx.http.post(GRID_URL, data=_form_dict(request_form(filters, years, sections)),
                                  headers={"X-Requested-With": "XMLHttpRequest", "Referer": PAGE_URL})

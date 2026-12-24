@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from dpo_monitor.etl.http import SourceUnavailable  # noqa: E402
 from dpo_monitor.etl.sources.rosstat_vacant import (  # noqa: E402
-    parse_filters, parse_grid, request_form, resolve_territory, section_rows)
+    load_years, parse_filters, parse_grid, request_form, resolve_territory, section_rows)
 
 TITLES = ["СЕЛЬСКОЕ ХОЗЯЙСТВО", *[f"РАЗДЕЛ {i}" for i in range(1, 5)], "СТРОИТЕЛЬСТВО", *[f"РАЗДЕЛ {i}" for i in range(6, 15)],
           "ОБРАЗОВАНИЕ", "ДЕЯТЕЛЬНОСТЬ В ОБЛАСТИ ЗДРАВООХРАНЕНИЯ", "РАЗДЕЛ 17", "РАЗДЕЛ 18", "РАЗДЕЛ 19",
@@ -35,6 +35,16 @@ def test_filters_and_sections():
     form = request_form(filters, [2026], sections)
     assert ("selectedFilterIds", "3_2026") in form and ("selectedFilterIds", "3_2025") not in form
     assert ("selectedFilterIds", "57940_100") not in form  # итог по всем видам не запрашивается
+
+
+def test_default_years_cover_training():
+    # Три года сводов 1-ПК до текущего года и сам текущий
+    assert load_years(list(range(2017, 2027)), None) == [2023, 2024, 2025, 2026]
+    assert load_years([2025, 2026], []) == [2025, 2026]
+    assert load_years([2025, 2026], ["2025"]) == [2025]
+    with pytest.raises(SourceUnavailable) as exc:
+        load_years([2025, 2026], [2016])
+    assert exc.value.kind == "params"
 
 
 @pytest.mark.parametrize("text", ["<html>технические работы</html>", page(TITLES[:-1]), page(TITLES[::-1])])

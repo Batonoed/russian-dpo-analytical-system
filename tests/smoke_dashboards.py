@@ -121,6 +121,9 @@ if ru["ready"]:
         region = min(rated, key=lambda r: r["rank_in_section"])
         rd = ana.get("/api/dashboards/subject", params={"territory": region["code"], "weeks": 12, "section": ru["section"]}).json()
         row = next((c for c in rd["coverage"] if c["okved_row_no"] == ru["section"]), None)
+        adjusted = [r for r in ru["regions"] if r["adj_significant"] is not None]
+        check("доказанность отличия согласована с интервалом", all(
+            r["adj_significant"] == (r["adj_low"] > 0 or r["adj_high"] < 0) for r in adjusted), str(len(adjusted)))
         check("обеспеченность субъекта совпадает с таблицей территорий", row and row["rank_in_section"] == 1
               and row["log2_ratio"] == region["coverage_log2"], str(row))
     if ru["forecast"]:

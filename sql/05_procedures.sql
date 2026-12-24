@@ -14,12 +14,9 @@ declare
     v_collection_start date;
     v_min_cell       integer := 30;   -- ДПО-вакансий в паре субъект × раздел для оценки обеспеченности
     v_min_regions    integer := 5;    -- субъектов в разделе для медианы
-    v_quarters       integer := 3;    -- последних кварталов Росстата в обеспеченности с поправкой
-    v_train_years    integer := 3;    -- лет 1-ПК в ней же
-    v_adj_from       date;
-    v_adj_to         date;
-    v_check_from     date;            -- полные месяцы ежедневного сбора, проверка обеспеченности с поправкой
-    v_check_to       date;
+    v_train_years    integer := 3;    -- лет 1-ПК и вакантных мест Росстата в обеспеченности с поправкой
+    v_share_days     integer;         -- период доли вакансий с требованием ДПО в ней же
+    v_share_from     date;
     v_min_group      integer := 10;   -- вакансий в каждой группе профессии
     v_last_complete  date;
     v_market_from    date;
@@ -60,6 +57,11 @@ begin
       join core.territories t on t.code = v.territory_code
      where v.creation_date between date '2015-01-01' and v_today
      group by v.creation_date, v.territory_code, t.parent_code;
+
+    -- День полон, если вакансии получены после 14:00 МСК следующего дня (как в forecast/service.py)
+    select least(((max(last_seen_at) at time zone 'UTC') + interval '3 hours' - interval '14 hours')::date - 1,
+                 (select max(day) from mart.vacancy_daily))
+      into v_last_complete from core.vacancies;
 
     -- Поправка на смещение выжившего для дней до начала непрерывного наблюдения (core.vacancy_survival)
     update mart.vacancy_daily d
@@ -226,78 +228,104 @@ begin
          where r.territory_code = c.territory_code and r.okved_row_no = c.okved_row_no;
     end if;
 
-    -- Обеспеченность с поправкой на охват портала. Спрос = вакансии по Росстату × доля ДПО среди вакансий портала
-    -- за те же кварталы, поэтому охват субъекта порталом сокращается
-    select min(period), (max(period) + interval '3 months' - interval '1 day')::date into v_adj_from, v_adj_to
-      from (select distinct period from core.vacant_jobs
-             where period + interval '3 months' <= v_demand_to + 1
-             order by period desc limit v_quarters) q;
-    if v_training_year is not null and v_adj_from is not null then
-        with jobs as (
-            select territory_code, okved_row_no, sum(required_workers) as v
-              from core.vacant_jobs where period between v_adj_from and v_adj_to group by 1, 2),
-        portal as (
-            select v.territory_code, s.okved_row_no, count(*) as p, count(*) filter (where v.requires_dpo) as d
+    -- Обеспеченность с поправкой на охват портала. Спрос = вакантные места Росстата × доля ДПО среди вакансий портала,
+    -- поэтому охват субъекта порталом сокращается. Обучение и вакантные места – средние за одни и те же годы.
+    -- Доля берётся за полные недели ежедневного сбора (от 4 до 52), более ранние вакансии восстановлены из среза и неполны
+    v_share_days := least(364, greatest(28, (v_last_complete - v_collection_start + 1) / 7 * 7));
+    v_share_from := v_last_complete - v_share_days + 1;
+    if v_training_year is not null and v_last_complete is not null then
+        with years as materialized (
+            select t.territory_code, t.okved_row_no, t.year, t.trained as t, j.v
+              from (select territory_code, okved_row_no, year, sum(trained) as trained from mart.training_okved
+                     where year > v_training_year - v_train_years group by 1, 2, 3) t
+              join (select territory_code, okved_row_no, extract(year from period)::integer as year, avg(required_workers) as v
+                      from core.vacant_jobs group by 1, 2, 3) j using (territory_code, okved_row_no, year)),
+        annual as (
+            select territory_code, okved_row_no, min(year) as year_from, max(year) as year_to, count(*) as n, avg(t) as t, avg(v) as v
+              from years group by 1, 2 having avg(v) > 0),
+        employers as materialized (
+            select v.territory_code, s.okved_row_no, coalesce(v.employer_inn, '') as employer,
+                   count(*) as p, count(*) filter (where v.requires_dpo) as d
               from core.vacancies_effective v join core.specialisation_okved s on s.specialisation = v.specialisation
-             where s.okved_row_no is not null and v.creation_date between v_adj_from and v_adj_to
-             group by 1, 2),
-        training as (
-            select territory_code, okved_row_no, avg(t) as t, count(*) as years, stddev_samp(t) as sd
-              from (select territory_code, okved_row_no, year, sum(trained) as t from mart.training_okved
-                     where year > v_training_year - v_train_years group by 1, 2, 3) y
-             group by 1, 2),
-        cells as (
-            select p.territory_code, p.okved_row_no, p.p, p.d, j.v, tr.t, tr.years, tr.sd, j.v * p.d / p.p as demand
-              from portal p
-              join core.territories t0 on t0.code = p.territory_code and t0.kind = 'region'
-              join jobs j using (territory_code, okved_row_no)
-              join training tr using (territory_code, okved_row_no)
-             where p.d >= v_min_cell and j.v >= v_min_cell),
+             where s.okved_row_no is not null and v.territory_code is not null
+               and v.creation_date between v_share_from and v_last_complete
+             group by 1, 2, 3),
+        portal as (
+            select territory_code, okved_row_no, sum(p) as p, sum(d) as d, count(*) as m from employers group by 1, 2),
+        cells as materialized (
+            select c.territory_code, c.okved_row_no, a.year_from, a.year_to, a.n, a.t, a.v, c.p, c.d, c.m, a.v * c.d / c.p as demand
+              from portal c
+              join core.territories t0 on t0.code = c.territory_code and t0.kind = 'region'
+              join annual a using (territory_code, okved_row_no)
+             where c.d >= v_min_cell),
         base as (
-            select okved_row_no, percentile_cont(0.5) within group (order by t / demand) as b, count(*) as n
-              from cells group by 1),
-        -- Ошибка счётчиков и ошибка трёхлетнего среднего обучения, обе в единицах log2
-        errors as (
-            select territory_code, okved_row_no,
-                   sqrt(1 / (years * t) + 1.0 / d + 1.0 / p) / ln(2) as count_error,
-                   coalesce(sd, 0) / (sqrt(years) * t * ln(2)) as training_error
-              from cells where t > 0)
+            select okved_row_no, percentile_cont(0.5) within group (order by t / demand) as b, count(*) as regions
+              from cells group by 1 having count(*) >= v_min_regions),
+        -- Обе ошибки – в единицах log2. Отношение обучения к вакантным местам колеблется между годами,
+        -- доля ДПО – между работодателями
+        ratio as (
+            select c.territory_code, c.okved_row_no, sqrt(sum((y.t - c.t / c.v * y.v) ^ 2) / (c.n - 1) / c.n) / c.t / ln(2) as e
+              from cells c join years y using (territory_code, okved_row_no)
+             where c.t > 0 and c.n > 1 group by c.territory_code, c.okved_row_no, c.t, c.v, c.n),
+        share as (
+            select c.territory_code, c.okved_row_no, sqrt(sum((e.d - c.d / c.p * e.p) ^ 2) * c.m / (c.m - 1)) / c.d / ln(2) as e
+              from cells c join employers e using (territory_code, okved_row_no)
+             where c.m > 1 group by c.territory_code, c.okved_row_no, c.p, c.d, c.m),
+        valued as materialized (
+            select c.*, b.b, b.regions, case when c.t > 0 and b.b > 0 then (ln(c.t / c.demand / b.b::numeric) / ln(2))::float8 end as y,
+                   r.e::float8 as ratio_error, s.e::float8 as share_error
+              from cells c join base b using (okved_row_no)
+              left join ratio r using (territory_code, okved_row_no)
+              left join share s using (territory_code, okved_row_no)),
+        -- Ошибка медианы: разброс числа субъектов ниже неё, делённый на плотность вблизи неё
+        median as (
+            select okved_row_no, sqrt(sum(f * (1 - f))) / nullif(sum(g), 0) as e
+              from (select okved_row_no, (1 + erf(-y / s / sqrt(2))) / 2 as f, exp(-least((y / s) ^ 2, 1000) / 2) / s / sqrt(2 * pi()) as g
+                      from (select okved_row_no, y, sqrt(ratio_error ^ 2 + share_error ^ 2) as s from valued) x
+                     where y is not null and s > 0) z
+             group by 1),
+        tested as (
+            select v.*, m.e as base_error, sqrt(v.ratio_error ^ 2 + v.share_error ^ 2 + m.e ^ 2) as se,
+                   (v.ratio_error ^ 2 + v.share_error ^ 2 + m.e ^ 2) ^ 2
+                       / nullif(v.ratio_error ^ 4 / (v.n - 1) + v.share_error ^ 4 / (v.m - 1), 0) as df
+              from valued v left join median m using (okved_row_no)),
+        measured as (
+            select *, mart.student_p(y / nullif(se, 0), df) as p_value, mart.student_critical(0.05, df) * se as half from tested),
+        ranked as (
+            select *, p_value * count(p_value) over (partition by okved_row_no)
+                          / rank() over (partition by okved_row_no order by p_value) as step
+              from measured)
         insert into mart.training_coverage_adj (territory_code, okved_row_no, training_from, training_to, demand_from, demand_to,
-                                                trained_avg, vacancies, dpo_vacancies, vacant_jobs, demand_estimate,
-                                                trained_per_demand, base_per_demand, log2_ratio, count_error, training_error,
-                                                std_error, regions_in_section, rank_in_section)
-        select c.territory_code, c.okved_row_no, v_training_year - v_train_years + 1, v_training_year, v_adj_from, v_adj_to,
-               round(c.t, 1), c.p, c.d, c.v, round(c.demand, 1), round(c.t / c.demand, 4), round(b.b::numeric, 4),
-               case when c.t > 0 and b.b > 0 then round((ln(c.t / c.demand / b.b::numeric) / ln(2))::numeric, 4) end,
-               round(e.count_error::numeric, 4), round(e.training_error::numeric, 4),
-               round(sqrt(e.count_error ^ 2 + e.training_error ^ 2)::numeric, 4),
-               b.n, rank() over (partition by c.okved_row_no order by c.t / c.demand)
-          from cells c
-          join base b using (okved_row_no)
-          left join errors e using (territory_code, okved_row_no)
-         where b.n >= v_min_regions;
+                                                trained_avg, vacancies, dpo_vacancies, employers, vacant_jobs, demand_estimate,
+                                                trained_per_demand, base_per_demand, log2_ratio, ratio_error, share_error,
+                                                base_error, std_error, error_df, log2_low, log2_high, p_value, p_adjusted,
+                                                regions_in_section, rank_in_section)
+        select territory_code, okved_row_no, year_from, year_to, v_share_from, v_last_complete,
+               round(t, 1), p, d, m, round(v, 1), round(demand, 1), round(t / demand, 4), round(b::numeric, 4), round(y::numeric, 4),
+               round(ratio_error::numeric, 4), round(share_error::numeric, 4), round(base_error::numeric, 4), round(se::numeric, 4),
+               round(df::numeric, 1), round((y - half)::numeric, 4), round((y + half)::numeric, 4),
+               p_value::numeric, case when p_value is not null then least(1, min(step) over (partition by okved_row_no order by p_value desc))::numeric end,
+               regions, rank() over (partition by okved_row_no order by t / demand)
+          from ranked;
 
-        -- Проверка на полных месяцах ежедневного сбора, более ранние вакансии восстановлены из среза и неполны
-        v_check_from := date_trunc('month', v_collection_start + interval '1 month' - interval '1 day')::date;
-        v_check_to := (date_trunc('month', v_demand_to + 1) - interval '1 day')::date;
-        if v_check_from > v_adj_from and v_check_to > v_check_from then
+        -- Проверка: доля вакансий с требованием ДПО за год, вместе с вакансиями, восстановленными из среза
+        if v_share_days < 364 then
             with portal as (
                 select v.territory_code, s.okved_row_no, count(*) as p, count(*) filter (where v.requires_dpo) as d
                   from core.vacancies_effective v join core.specialisation_okved s on s.specialisation = v.specialisation
-                 where s.okved_row_no is not null and v.creation_date between v_check_from and v_check_to
+                 where s.okved_row_no is not null and v.creation_date between v_last_complete - 364 and v_last_complete
                  group by 1, 2),
             cells as (
                 select a.territory_code, a.okved_row_no, p.d, a.trained_avg / (a.vacant_jobs * p.d / p.p) as q
                   from mart.training_coverage_adj a join portal p using (territory_code, okved_row_no)
-                 where p.d >= v_min_cell and a.trained_avg > 0),
+                 where a.trained_avg > 0 and a.vacant_jobs > 0),
             base as (
-                select okved_row_no, percentile_cont(0.5) within group (order by q) as b, count(*) as n
-                  from cells group by 1)
+                select okved_row_no, percentile_cont(0.5) within group (order by q) as b from cells group by 1)
             update mart.training_coverage_adj a
-               set check_from = v_check_from, check_to = v_check_to, check_dpo_vacancies = c.d,
+               set check_from = v_last_complete - 364, check_to = v_last_complete, check_dpo_vacancies = c.d,
                    check_log2 = round((ln(c.q / b.b::numeric) / ln(2))::numeric, 4)
               from cells c join base b using (okved_row_no)
-             where b.n >= v_min_regions and a.territory_code = c.territory_code and a.okved_row_no = c.okved_row_no;
+             where a.territory_code = c.territory_code and a.okved_row_no = c.okved_row_no;
         end if;
     end if;
 
@@ -314,15 +342,11 @@ begin
       join core.labour_indicators i on i.code = v.indicator_code
       join core.territories t on t.code = v.territory_code;
 
-    -- День полон, если вакансии получены после 14:00 МСК следующего дня (как в forecast/service.py)
     delete from mart.data_status;
     insert into mart.data_status (refreshed_at, vacancies_last_seen_at, vacancies_last_complete_day, training_year,
                                   demand_from, demand_to, collection_start_day, coverage_min_vacancies)
-    select now(), s.last_seen,
-           least(((s.last_seen at time zone 'UTC') + interval '3 hours' - interval '14 hours')::date - 1,
-                 (select max(day) from mart.vacancy_daily)),
-           v_training_year, v_demand_from, v_demand_to, v_collection_start, v_min_cell
-      from (select max(last_seen_at) as last_seen from core.vacancies) s;
+    select now(), max(last_seen_at), v_last_complete, v_training_year, v_demand_from, v_demand_to, v_collection_start, v_min_cell
+      from core.vacancies;
 
     -- Надбавка за ДПО внутри профессии против вакансий без требований обучения.
     -- Зарплата – середина вилки, значения вне 10 тыс. – 1 млн руб. отбрасываются
@@ -358,7 +382,6 @@ begin
     end if;
 
     -- Аномалии спроса – факт вне интервала самого позднего прогноза, для которого день был будущим
-    select vacancies_last_complete_day into v_last_complete from mart.data_status;
     delete from mart.demand_anomalies;
     if v_last_complete is not null then
         with days as (
