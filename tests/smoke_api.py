@@ -82,6 +82,24 @@ check("режим доступа lan сохраняется", admin.put("/api/ad
 check("недопустимый режим отклонён", admin.put("/api/admin/settings", json={"access_mode": "internet"}).status_code == 422)
 admin.put("/api/admin/settings", json={"access_mode": "local"})
 
+guest = httpx.Client(base_url=BASE, headers=H)
+check("просмотр без входа выключен по умолчанию", guest.get("/api/guest/status").json() == {"enabled": False}
+      and guest.get("/api/guest/start").status_code == 403)
+r = admin.put("/api/admin/settings", json={"guest_enabled": True})
+check("администратор включает просмотр без перезапуска", r.status_code == 200 and r.json()["restart_required"] is False, r.text)
+check("режим доступа при этом не меняется", admin.get("/api/admin/settings").json()["access_mode"] == "local")
+r = guest.get("/api/guest/start")
+check("гость открывает просмотр", r.status_code == 200 and len(r.json()["territories"]) > 90, r.text[:200])
+check("гость ищет профессию и читает свод", guest.get("/api/guest/professions", params={"q": "учитель"}).status_code == 200
+      and guest.get("/api/guest/training").status_code == 200)
+check("гость задаёт период", guest.get("/api/guest/professions", params={"from": "2026-10-01", "to": "2026-10-31"}).json() == {"items": []})
+check("начало периода позже конца → 422", guest.get("/api/guest/professions", params={"from": "2026-10-31", "to": "2026-10-01"}).status_code == 422)
+check("нет такой территории → 404", guest.get("/api/guest/training", params={"territory": "ZZ"}).status_code == 404)
+check("остальные разделы гостю закрыты", all(guest.get(u).status_code == 401 for u in
+      ("/api/data/tables", "/api/dashboards/map", "/api/pk/summary", "/api/admin/users", "/api/admin/settings")))
+admin.put("/api/admin/settings", json={"guest_enabled": False})
+check("выключение закрывает просмотр сразу", guest.get("/api/guest/start").status_code == 403)
+
 check("удаление пользователя", admin.delete(f"/api/admin/users/{analyst_id}").status_code == 200)
 check("сессия удалённого пользователя недействительна", bad.get("/api/auth/me").status_code == 401)
 

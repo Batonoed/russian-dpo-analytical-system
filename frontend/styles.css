@@ -195,7 +195,11 @@ h4 { font-size: 14px; margin: 12px 0 4px; }
 .dash-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .dash-grid > .card { min-width: 0; }
 .chart.short { height: 260px; }
-.chart.tall { height: 520px; }
+.chart.map { height: 460px; }
+.chart.structure { height: 440px; }
+/* График растягивается до высоты соседней карточки */
+.card.fill { display: flex; flex-direction: column; }
+.card.fill .chart { flex: 1 0 auto; }
 .table-scroll { max-height: 520px; overflow: auto; margin: 8px 0; }
 .table-scroll.short { max-height: 300px; }
 table.compact th, table.compact td { padding: 5px 8px; font-size: 13px; }
@@ -205,7 +209,6 @@ table.compact thead th { position: sticky; top: 0; background: var(--surface); }
 
 /* Расшифровка обозначений под графиком */
 .abbr-list { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 3px 16px; font-size: 13px; color: var(--muted); }
-.abbr-list.columns { grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); }
 .abbr-list b { display: inline-block; min-width: 38px; color: var(--text); }
 .abbr-list b.dpo { color: var(--accent); }
 .abbr-list b.training { color: #8e44ad; }
@@ -222,10 +225,12 @@ tr.group-row td { background: var(--bg); padding-top: 10px; }
 td.num.active { font-weight: 600; }
 select.pk-section { max-width: min(420px, 100%); }
 .rating > label select { width: 100%; min-width: 0; }
+.rating table.compact th, .rating table.compact td { padding: 5px; }
+.rating table.compact th.num { white-space: normal; }
 
 .inline-select { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
 .inline-select select { padding: 4px 8px; font-size: 13px; color: var(--text); max-width: 280px; }
-.segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.segmented { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
 .segmented button { border: none; border-radius: 0; padding: 4px 12px; }
 .segmented button.active { background: var(--accent); color: var(--accent-text); }
 
@@ -283,7 +288,7 @@ a { color: var(--accent); }
 
 @media (max-width: 900px) {
   .dash-grid { grid-template-columns: 1fr; }
-  .chart.tall { height: 460px; }
+  .chart.structure { height: 460px; }
 }
 
 /* Данные */
@@ -345,6 +350,10 @@ th.clickable { cursor: pointer; user-select: none; }
             color: var(--text); font-size: 13px; font-weight: 400; line-height: 1.45; text-align: left; white-space: normal;
             box-shadow: 0 4px 14px rgba(0, 0, 0, .12); }
 .help:hover .help-tip, .help:focus .help-tip { display: block; }
+.help.to-left .help-tip { left: auto; right: -8px; }
+.help-tip { white-space: pre-line; }
+.kpi-title .help { width: 16px; height: 16px; font-size: 11px; }
+.kpi-title .help-tip { max-width: min(320px, 80vw); }
 /* «Подробнее» и «Методика»: технические детали и длинные пояснения свёрнуты */
 details.more { margin-top: 6px; }
 details.more > summary { cursor: pointer; color: var(--muted); font-size: 13px; }
@@ -358,4 +367,49 @@ table.sources td.actions { min-width: max-content; }
 @media (max-width: 1500px) {
   table.sources td.nowrap .hint { white-space: normal; min-width: 150px; }
   table.sources td.actions { flex-wrap: wrap; min-width: 250px; }
+}
+
+/* Вкладка «Карта субъектов»: карта занимает окно, показатели выбранного субъекта сбоку */
+.content:has(.region-map-tab) { max-width: none; }
+.map-layout { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 16px; align-items: start; }
+.map-layout .card { margin: 0; }
+/* Карта занимает всю высоту окна, на узком экране остаётся обычной */
+.chart.map.full { height: 460px; }
+@media (min-width: 901px) {
+  .shell:has(.region-map-tab) { height: 100vh; min-height: 620px; grid-template-rows: auto auto minmax(0, 1fr); }
+  .content:has(.region-map-tab), .region-map-tab, .region-map-tab .map-layout > .card { display: flex; flex-direction: column; min-height: 0; }
+  .region-map-tab, .region-map-tab .map-layout { flex: 1; min-height: 0; }
+  .region-map-tab .map-layout { align-items: stretch; }
+  .region-map-tab .chart.map.full { flex: 1; height: auto; min-height: 0; }
+  .region-map-tab .map-side { overflow-y: auto; }
+  .region-map-tab .map-side > .hint:last-child { margin-top: auto; padding-top: 12px; }
+}
+.map-side dl { margin: 12px 0; }
+.map-side dt { color: var(--muted); font-size: 13px; }
+.map-side dd { margin: 2px 0 12px; }
+@media (max-width: 900px) { .map-layout { grid-template-columns: minmax(0, 1fr); } }
+
+/* Выбор периода по календарю */
+.period { position: relative; display: grid; gap: 4px; align-content: start; font-size: 14px; }
+.period-button { display: flex; justify-content: space-between; gap: 8px; width: 100%; font-size: 15px; font-weight: 400; text-align: left; }
+.period-panel { position: absolute; z-index: 50; top: calc(100% + 6px); right: 0; width: max-content; max-width: calc(100vw - 24px); padding: 14px;
+                background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: 0 8px 28px rgba(0, 0, 0, .2); }
+.period-presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.period-presets button.active { border-color: var(--accent); color: var(--accent); }
+.period-months { display: flex; gap: 20px; margin-top: 10px; }
+.period-head { display: grid; grid-template-columns: 32px 1fr 32px; align-items: center; text-align: center; margin-bottom: 6px; }
+.period-head button { padding: 2px 0; }
+.period-days { display: grid; grid-template-columns: repeat(7, 36px); row-gap: 2px; text-align: center; font-size: 13px; }
+.period-days button { height: 34px; padding: 0; border: none; border-radius: 0; background: none; font-size: 14px; }
+.period-days button:hover:not(:disabled) { background: var(--bg); }
+.period-days button.inside { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.period-days button.picked { background: var(--accent); color: var(--accent-text); border-radius: 6px; }
+.period-days button:disabled { opacity: .35; }
+@media (max-width: 700px) {
+  .period-panel { left: 0; right: 0; width: auto; max-width: none; }
+  .period-month:first-child .period-days, .period-month:first-child b { display: none; }
+  .period-months { display: grid; }
+  .period-month { grid-area: 1 / 1; }
+  .period-month:first-child { justify-self: start; width: 32px; height: 32px; z-index: 1; }
+  .period-days { grid-template-columns: repeat(7, minmax(0, 1fr)); }
 }

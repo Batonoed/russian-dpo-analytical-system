@@ -17,6 +17,7 @@ DB_ROLES = {
     "engineer": "dpo_engineer",
     "methodist": "dpo_methodist",
     "analyst": "dpo_analyst",
+    "guest": "dpo_guest",
     "etl": "dpo_etl",
 }
 

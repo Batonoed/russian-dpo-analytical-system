@@ -7,8 +7,10 @@ import { MarkerReviewTab } from '/static/marker_review.js';
 import { BackupTab } from '/static/backup.js';
 import { ForecastTab } from '/static/forecast.js';
 import { SubjectDashboardTab, OpsDashboardTab } from '/static/dashboards.js';
+import { RegionMapTab } from '/static/region_map.js';
 import { LineageTab } from '/static/lineage.js';
 import { PkTab } from '/static/pk.js';
+import { GuestView } from '/static/guest.js';
 
 // Первичная настройка
 const SetupView = {
@@ -44,11 +46,13 @@ const SetupView = {
 
 // Вход
 const LoginView = {
-  emits: ['done'],
+  emits: ['done', 'guest'],
   setup(_, { emit }) {
     const form = reactive({ login: '', password: '' });
     const error = ref('');
     const busy = ref(false);
+    const guest = ref(false);
+    onMounted(async () => { try { guest.value = (await api('GET', '/api/guest/status')).enabled; } catch { /* кнопка не показывается */ } });
     async function submit() {
       error.value = '';
       busy.value = true;
@@ -56,7 +60,7 @@ const LoginView = {
       catch (e) { error.value = e.message; form.password = ''; }
       finally { busy.value = false; }
     }
-    return { form, error, busy, submit };
+    return { form, error, busy, guest, submit };
   },
   template: `
     <div class="center-screen">
@@ -67,6 +71,10 @@ const LoginView = {
         <label>Пароль<input v-model="form.password" type="password" autocomplete="current-password" required></label>
         <p v-if="error" class="error">{{ error }}</p>
         <button class="primary" :disabled="busy">Войти</button>
+        <template v-if="guest">
+          <button type="button" @click="$emit('guest')">Посмотреть без входа</button>
+          <p class="hint">Вакансии, зарплаты и обучение по профессии, без пароля.</p>
+        </template>
       </form>
     </div>`,
 };
@@ -261,19 +269,33 @@ const AuditTab = {
 const SettingsTab = {
   setup() {
     const mode = ref('local');
+    const guest = ref(false);
+    const guestNotice = ref('');
+    const guestError = ref('');
     const error = ref('');
     const notice = ref('');
     onMounted(async () => {
-      try { mode.value = (await api('GET', '/api/admin/settings')).access_mode; } catch (e) { error.value = e.message; }
+      try {
+        const settings = await api('GET', '/api/admin/settings');
+        mode.value = settings.access_mode; guest.value = settings.guest_enabled;
+      } catch (e) { error.value = e.message; }
     });
     async function save() {
       error.value = ''; notice.value = '';
       try {
-        await api('PUT', '/api/admin/settings', { access_mode: mode.value });
-        notice.value = 'Сохранено. Изменение вступит в силу после перезапуска системы.';
+        const { restart_required } = await api('PUT', '/api/admin/settings', { access_mode: mode.value });
+        notice.value = restart_required ? 'Сохранено. Изменение вступит в силу после перезапуска системы.' : 'Режим доступа не изменился.';
       } catch (e) { error.value = e.message; }
     }
-    return { mode, error, notice, save };
+    // Действует сразу, без перезапуска
+    async function saveGuest() {
+      guestError.value = ''; guestNotice.value = '';
+      try {
+        await api('PUT', '/api/admin/settings', { guest_enabled: guest.value });
+        guestNotice.value = guest.value ? 'Просмотр без входа включён.' : 'Просмотр без входа выключен.';
+      } catch (e) { guestError.value = e.message; guest.value = !guest.value; }
+    }
+    return { mode, error, notice, save, guest, guestNotice, guestError, saveGuest };
   },
   template: `
     <section>
@@ -287,6 +309,13 @@ const SettingsTab = {
         <p v-if="notice" class="notice">{{ notice }}</p>
         <div class="buttons"><button class="primary">Сохранить</button></div>
       </form>
+      <div class="card form-grid">
+        <h3>Просмотр без входа</h3>
+        <label class="checkbox"><input type="checkbox" v-model="guest" @change="saveGuest"> Разрешить просмотр рядовым пользователям без пароля</label>
+        <p class="hint">Открываются четыре экрана: профессия, карта, обучение в регионе, где учиться. Видны только сводные данные, отдельные вакансии и работодатели не показываются. Другие компьютеры увидят просмотр, если разрешён доступ из локальной сети.</p>
+        <p v-if="guestError" class="error">{{ guestError }}</p>
+        <p v-if="guestNotice" class="notice">{{ guestNotice }} <a v-if="guest" href="/#guest" target="_blank">Открыть просмотр</a></p>
+      </div>
     </section>`,
 };
 
@@ -301,7 +330,7 @@ const TAB_COMPONENTS = {
   users: UsersTab, account: AccountTab, audit: AuditTab, settings: SettingsTab, backups: BackupTab,
   sources: SourcesTab, pipeline: PipelineTab, logs: LogsTab, data: DataTab, marts: DataTab, 'ops-dashboard': OpsDashboardTab,
   quality: QualityTab, quarantine: QuarantineTab, 'form-versions': FormVersionsTab, 'marker-review': MarkerReviewTab,
-  'subject-dashboard': SubjectDashboardTab, forecast: ForecastTab, lineage: LineageTab, pk: PkTab,
+  'subject-dashboard': SubjectDashboardTab, 'region-map': RegionMapTab, forecast: ForecastTab, lineage: LineageTab, pk: PkTab,
 };
 
 const ShellView = {
@@ -331,14 +360,14 @@ const ShellView = {
         <button v-for="t in me.tabs" :key="t.id" :class="{ active: t.id === activeId }" @click="select(t.id)">{{ t.title }}</button>
       </nav>
       <main class="content">
-        <component :is="component" :key="activeId" :me="me" :tab="active" @relogin="$emit('relogin')" @refresh="$emit('refresh')" />
+        <component :is="component" :key="activeId" :me="me" :tab="active" @open="select" @relogin="$emit('relogin')" @refresh="$emit('refresh')" />
       </main>
     </div>`,
 };
 
 // Приложение
 createApp({
-  components: { SetupView, LoginView, ShellView },
+  components: { SetupView, LoginView, ShellView, GuestView },
   setup() {
     const state = ref('loading');
     const me = ref(null);
@@ -348,6 +377,8 @@ createApp({
       try {
         const { needs_setup } = await api('GET', '/api/setup/status');
         if (needs_setup) { state.value = 'setup'; return; }
+        // Адрес с #guest открывает просмотр без входа, ссылку можно передать другим
+        if (location.hash === '#guest' && (await api('GET', '/api/guest/status')).enabled) { state.value = 'guest'; return; }
         me.value = await api('GET', '/api/auth/me');
         state.value = 'app';
       } catch (e) {
@@ -360,15 +391,18 @@ createApp({
       try { await api('POST', '/api/auth/logout'); } catch { /* сессия уже завершена */ }
       me.value = null; state.value = 'login';
     }
+    function openGuest() { history.replaceState(null, '', '#guest'); state.value = 'guest'; }
+    function closeGuest() { history.replaceState(null, '', location.pathname); init(); }
     function relogin() { me.value = null; state.value = 'login'; }
     onMounted(init);
-    return { state, me, message, signedIn, logout, relogin, init };
+    return { state, me, message, signedIn, logout, relogin, init, openGuest, closeGuest };
   },
   template: `
     <div v-if="state === 'loading'" class="center-screen muted">Загрузка…</div>
     <div v-else-if="state === 'error'" class="center-screen"><div class="card">Не удалось подключиться к серверу. {{ message }}</div></div>
     <SetupView v-else-if="state === 'setup'" @done="signedIn" />
-    <LoginView v-else-if="state === 'login'" @done="signedIn" />
+    <LoginView v-else-if="state === 'login'" @done="signedIn" @guest="openGuest" />
+    <GuestView v-else-if="state === 'guest'" @login="closeGuest" />
     <ShellView v-else :me="me" @logout="logout" @relogin="relogin" @refresh="init" />`,
 }).mount('#app');
 

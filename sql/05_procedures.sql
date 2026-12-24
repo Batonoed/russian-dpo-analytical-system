@@ -14,8 +14,15 @@ declare
     v_collection_start date;
     v_min_cell       integer := 30;   -- ДПО-вакансий в паре субъект × раздел для оценки обеспеченности
     v_min_regions    integer := 5;    -- субъектов в разделе для медианы
+    v_quarters       integer := 3;    -- последних кварталов Росстата в обеспеченности с поправкой
+    v_train_years    integer := 3;    -- лет 1-ПК в ней же
+    v_adj_from       date;
+    v_adj_to         date;
+    v_check_from     date;            -- полные месяцы ежедневного сбора, проверка обеспеченности с поправкой
+    v_check_to       date;
     v_min_group      integer := 10;   -- вакансий в каждой группе профессии
     v_last_complete  date;
+    v_market_from    date;
 begin
     perform pg_advisory_xact_lock(hashtext('mart.refresh'));
 
@@ -120,6 +127,7 @@ begin
     delete from mart.alignment_okved;
     delete from mart.alignment_index;
     delete from mart.training_coverage;
+    delete from mart.training_coverage_adj;
     if v_training_year is not null and v_demand_to is not null then
         with training as (
             select territory_code, okved_row_no, sum(trained) as trained
@@ -218,6 +226,81 @@ begin
          where r.territory_code = c.territory_code and r.okved_row_no = c.okved_row_no;
     end if;
 
+    -- Обеспеченность с поправкой на охват портала. Спрос = вакансии по Росстату × доля ДПО среди вакансий портала
+    -- за те же кварталы, поэтому охват субъекта порталом сокращается
+    select min(period), (max(period) + interval '3 months' - interval '1 day')::date into v_adj_from, v_adj_to
+      from (select distinct period from core.vacant_jobs
+             where period + interval '3 months' <= v_demand_to + 1
+             order by period desc limit v_quarters) q;
+    if v_training_year is not null and v_adj_from is not null then
+        with jobs as (
+            select territory_code, okved_row_no, sum(required_workers) as v
+              from core.vacant_jobs where period between v_adj_from and v_adj_to group by 1, 2),
+        portal as (
+            select v.territory_code, s.okved_row_no, count(*) as p, count(*) filter (where v.requires_dpo) as d
+              from core.vacancies_effective v join core.specialisation_okved s on s.specialisation = v.specialisation
+             where s.okved_row_no is not null and v.creation_date between v_adj_from and v_adj_to
+             group by 1, 2),
+        training as (
+            select territory_code, okved_row_no, avg(t) as t, count(*) as years, stddev_samp(t) as sd
+              from (select territory_code, okved_row_no, year, sum(trained) as t from mart.training_okved
+                     where year > v_training_year - v_train_years group by 1, 2, 3) y
+             group by 1, 2),
+        cells as (
+            select p.territory_code, p.okved_row_no, p.p, p.d, j.v, tr.t, tr.years, tr.sd, j.v * p.d / p.p as demand
+              from portal p
+              join core.territories t0 on t0.code = p.territory_code and t0.kind = 'region'
+              join jobs j using (territory_code, okved_row_no)
+              join training tr using (territory_code, okved_row_no)
+             where p.d >= v_min_cell and j.v >= v_min_cell),
+        base as (
+            select okved_row_no, percentile_cont(0.5) within group (order by t / demand) as b, count(*) as n
+              from cells group by 1),
+        -- Ошибка счётчиков и ошибка трёхлетнего среднего обучения, обе в единицах log2
+        errors as (
+            select territory_code, okved_row_no,
+                   sqrt(1 / (years * t) + 1.0 / d + 1.0 / p) / ln(2) as count_error,
+                   coalesce(sd, 0) / (sqrt(years) * t * ln(2)) as training_error
+              from cells where t > 0)
+        insert into mart.training_coverage_adj (territory_code, okved_row_no, training_from, training_to, demand_from, demand_to,
+                                                trained_avg, vacancies, dpo_vacancies, vacant_jobs, demand_estimate,
+                                                trained_per_demand, base_per_demand, log2_ratio, count_error, training_error,
+                                                std_error, regions_in_section, rank_in_section)
+        select c.territory_code, c.okved_row_no, v_training_year - v_train_years + 1, v_training_year, v_adj_from, v_adj_to,
+               round(c.t, 1), c.p, c.d, c.v, round(c.demand, 1), round(c.t / c.demand, 4), round(b.b::numeric, 4),
+               case when c.t > 0 and b.b > 0 then round((ln(c.t / c.demand / b.b::numeric) / ln(2))::numeric, 4) end,
+               round(e.count_error::numeric, 4), round(e.training_error::numeric, 4),
+               round(sqrt(e.count_error ^ 2 + e.training_error ^ 2)::numeric, 4),
+               b.n, rank() over (partition by c.okved_row_no order by c.t / c.demand)
+          from cells c
+          join base b using (okved_row_no)
+          left join errors e using (territory_code, okved_row_no)
+         where b.n >= v_min_regions;
+
+        -- Проверка на полных месяцах ежедневного сбора, более ранние вакансии восстановлены из среза и неполны
+        v_check_from := date_trunc('month', v_collection_start + interval '1 month' - interval '1 day')::date;
+        v_check_to := (date_trunc('month', v_demand_to + 1) - interval '1 day')::date;
+        if v_check_from > v_adj_from and v_check_to > v_check_from then
+            with portal as (
+                select v.territory_code, s.okved_row_no, count(*) as p, count(*) filter (where v.requires_dpo) as d
+                  from core.vacancies_effective v join core.specialisation_okved s on s.specialisation = v.specialisation
+                 where s.okved_row_no is not null and v.creation_date between v_check_from and v_check_to
+                 group by 1, 2),
+            cells as (
+                select a.territory_code, a.okved_row_no, p.d, a.trained_avg / (a.vacant_jobs * p.d / p.p) as q
+                  from mart.training_coverage_adj a join portal p using (territory_code, okved_row_no)
+                 where p.d >= v_min_cell and a.trained_avg > 0),
+            base as (
+                select okved_row_no, percentile_cont(0.5) within group (order by q) as b, count(*) as n
+                  from cells group by 1)
+            update mart.training_coverage_adj a
+               set check_from = v_check_from, check_to = v_check_to, check_dpo_vacancies = c.d,
+                   check_log2 = round((ln(c.q / b.b::numeric) / ln(2))::numeric, 4)
+              from cells c join base b using (okved_row_no)
+             where b.n >= v_min_regions and a.territory_code = c.territory_code and a.okved_row_no = c.okved_row_no;
+        end if;
+    end if;
+
     delete from mart.key_rate_daily;
     insert into mart.key_rate_daily (day, rate, is_change_day)
     select d::date, k.rate, coalesce(k.rate is distinct from lag(k.rate) over (order by d), false)
@@ -305,6 +388,55 @@ begin
                p.forecast_run_id
           from actual a
           join picked p on p.territory_code = a.territory_code and p.day = a.day;
+    end if;
+
+    -- Рынок труда по профессиям для гостевого доступа. Только период ежедневного сбора, более ранние вакансии неполны
+    delete from mart.profession_market;
+    delete from mart.profession_facts;
+    if v_last_complete is not null then
+        v_market_from := greatest(v_last_complete - 364, least(v_collection_start, v_last_complete - 27));
+        update mart.data_status set market_from = v_market_from, market_to = v_last_complete;
+        with vac as materialized (
+            select v.territory_code, t.parent_code, v.creation_date, v.requires_dpo,
+                   v.requires_training and not v.requires_dpo as training,
+                   nullif(nullif(v.typical_position, 'Ничего не выбрано'), '') as typical, v.job_name,
+                   coalesce((v.salary_min + v.salary_max) / 2.0, v.salary_min, v.salary_max) as salary,
+                   v.dpo_markers, v.training_markers
+              from core.vacancies_effective v
+              join core.territories t on t.code = v.territory_code and t.kind = 'region'
+             where v.creation_date between v_market_from and v_last_complete),
+        -- Название приводится к общему виду один раз для всех вакансий с ним
+        names as materialized (
+            select job_name, mart.profession_name(job_name) as name
+              from (select distinct job_name from vac where typical is null) d)
+        insert into mart.profession_facts (territory_code, district_code, profession, creation_date, requires_dpo, training, salary, markers)
+        select v.territory_code, v.parent_code, coalesce(v.typical, n.name), v.creation_date, v.requires_dpo, v.training,
+               case when v.salary between 10000 and 1000000 then v.salary end,
+               coalesce(case when v.requires_dpo and cardinality(v.dpo_markers) > 1 then array_remove(v.dpo_markers, 'медицинская_должность')
+                             when v.requires_dpo then v.dpo_markers
+                             when v.training then v.training_markers end, '{}')
+          from vac v
+          left join names n on v.typical is null and n.job_name = v.job_name
+         where coalesce(v.typical, n.name) is not null;
+
+        insert into mart.profession_market (territory_code, profession, vacancies, required, dpo, training, salary_vacancies,
+                                            salary_min, salary_p25, salary_median, salary_p75, salary_max,
+                                            required_salary_vacancies, required_salary_median, base_salary_vacancies, base_salary_median)
+        select code, profession, n, required, dpo, training, salary_n,
+               round(low), round(q[1]::numeric), round(q[2]::numeric), round(q[3]::numeric), round(high),
+               required_n, round(required_median::numeric), base_n, round(base_median::numeric)
+          from (select a.code, f.profession, count(*) as n, count(*) filter (where f.requires_dpo or f.training) as required,
+                       count(*) filter (where f.requires_dpo) as dpo, count(*) filter (where f.training) as training,
+                       count(f.salary) as salary_n, min(f.salary) as low, max(f.salary) as high,
+                       percentile_cont(array[0.25, 0.5, 0.75]) within group (order by f.salary) as q,
+                       count(f.salary) filter (where f.requires_dpo or f.training) as required_n,
+                       percentile_cont(0.5) within group (order by f.salary) filter (where f.requires_dpo or f.training) as required_median,
+                       count(f.salary) filter (where not (f.requires_dpo or f.training)) as base_n,
+                       percentile_cont(0.5) within group (order by f.salary) filter (where not (f.requires_dpo or f.training)) as base_median
+                  from mart.profession_facts f
+                  cross join lateral (values (f.territory_code), (f.district_code), ('RU')) a (code)
+                 where a.code is not null
+                 group by 1, 2 having count(*) >= v_min_group) g;
     end if;
 
     -- Витрины 1-ПК пересчитываются, только если изменились исходные данные

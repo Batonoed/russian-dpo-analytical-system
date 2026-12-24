@@ -40,7 +40,8 @@ class AccountUpdate(BaseModel):
 
 
 class SettingsUpdate(BaseModel):
-    access_mode: Literal["local", "lan"]
+    access_mode: Literal["local", "lan"] | None = None
+    guest_enabled: bool | None = None
 
 
 def _db_error(exc: psycopg.Error) -> HTTPException:
@@ -175,14 +176,22 @@ def audit_log(limit: int = Query(200, ge=1, le=1000), user: CurrentUser = Depend
 @router.get("/settings")
 def get_system_settings(user: CurrentUser = Depends(admin_only)) -> dict:
     with connection("admin") as conn:
-        value = conn.execute("select value from app.settings where key = 'server.access_mode'").fetchone()["value"]
-    return {"access_mode": value, "restart_required_note": "Изменение режима доступа вступает в силу после перезапуска"}
+        values = {r["key"]: r["value"] for r in conn.execute("select key, value from app.settings").fetchall()}
+    return {"access_mode": values["server.access_mode"], "guest_enabled": values.get("guest.enabled") is True, "restart_required_note": "Изменение режима доступа вступает в силу после перезапуска"}
 
 
 @router.put("/settings")
 def put_system_settings(body: SettingsUpdate, request: Request, user: CurrentUser = Depends(admin_only)) -> dict:
+    """Режим доступа действует после перезапуска, гостевой просмотр – сразу. В журнал попадают только изменения."""
+    wanted = {"server.access_mode": body.access_mode, "guest.enabled": body.guest_enabled}
+    changed = []
     with connection("admin") as conn:
-        conn.execute("update app.settings set value = %s, updated_at = now(), updated_by = %s where key = 'server.access_mode'",
-                     (Jsonb(body.access_mode), user.id))
-        audit(conn, request, user, "settings.updated", "setting", "server.access_mode", {"value": body.access_mode})
-    return {"ok": True, "restart_required": True}
+        current = {r["key"]: r["value"] for r in conn.execute("select key, value from app.settings for update").fetchall()}
+        for key, value in wanted.items():
+            if value is None or current.get(key) == value:
+                continue
+            conn.execute("update app.settings set value = %s, updated_at = now(), updated_by = %s where key = %s",
+                         (Jsonb(value), user.id, key))
+            audit(conn, request, user, "settings.updated", "setting", key, {"value": value})
+            changed.append(key)
+    return {"ok": True, "restart_required": "server.access_mode" in changed}

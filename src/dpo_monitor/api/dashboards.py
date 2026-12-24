@@ -63,13 +63,16 @@ def _rating(conn, last_day, section: int | None) -> tuple[list[dict], list[dict]
                   i.mismatch_index::float8 as mismatch_index, i.rank_desc, i.dpo_vacancies_total, i.trained_total::float8 as trained_total,
                   o.okved_section as top_deficit_section, o.name as top_deficit_name,
                   g.log2_ratio::float8 as coverage_log2, g.trained_per_vacancy::float8 as trained_per_vacancy,
-                  g.dpo_vacancies as coverage_vacancies, g.rank_in_section, (g.territory_code is not null and g.trained = 0) as coverage_zero
+                  g.dpo_vacancies as coverage_vacancies, g.rank_in_section, (g.territory_code is not null and g.trained = 0) as coverage_zero,
+                  j.log2_ratio::float8 as adj_log2, j.std_error::float8 as adj_error, (j.territory_code is not null and j.trained_avg = 0) as adj_zero,
+                  abs(j.log2_ratio) > 1.96 * j.std_error as adj_significant, j.check_log2::float8 as adj_check
              from mart.dim_territory t
              left join cur c on c.territory_code = t.code
              left join prev p on p.territory_code = t.code
              left join mart.alignment_index i on i.territory_code = t.code
              left join mart.dim_okved o on o.row_no = i.top_deficit_okved
              left join mart.training_coverage g on g.territory_code = t.code and g.okved_row_no = %(section)s
+             left join mart.training_coverage_adj j on j.territory_code = t.code and j.okved_row_no = %(section)s
             where t.kind in ('region', 'federal_district')
             order by t.name""", {"last": last_day, "section": section}).fetchall()
     regions = [r for r in rows if r["kind"] == "region"]
@@ -85,6 +88,31 @@ def _rating(conn, last_day, section: int | None) -> tuple[list[dict], list[dict]
         r["share_of_ru"] = r["dpo_28d"] / total if total else None
         r["dpo_share"] = r["dpo_28d"] / r["vacancies_28d"] if r["vacancies_28d"] else None
     return regions, list(districts.values())
+
+
+def _coverage_sections(conn, section: int | None) -> tuple[list[dict], int | None, dict | None]:
+    """Разделы с рассчитанной обеспеченностью, выбранный раздел и сведения о показателе с поправкой."""
+    sections = conn.execute(
+        """select g.okved_row_no, o.okved_section, o.name, count(*) filter (where g.kind = 'region') as regions,
+                  sum(g.dpo_vacancies) filter (where g.kind = 'region') as dpo_vacancies
+             from mart.training_coverage g join mart.dim_okved o on o.row_no = g.okved_row_no
+            group by 1, 2, 3 having count(*) filter (where g.kind = 'region') > 0
+            order by dpo_vacancies desc""").fetchall()
+    if section is None or section not in {s["okved_row_no"] for s in sections}:
+        section = sections[0]["okved_row_no"] if sections else None
+    adjusted = conn.execute(
+        """select min(training_from) as training_from, max(training_to) as training_to,
+                  min(demand_from) as demand_from, max(demand_to) as demand_to, count(*) as cells
+             from mart.training_coverage_adj""").fetchone()
+    if not adjusted["cells"]:
+        return sections, section, None
+    # Согласие рангов с расчётом по полным месяцам сбора в выбранном разделе
+    check = conn.execute(
+        """with r as (select check_from, check_to, rank() over (order by log2_ratio) as x, rank() over (order by check_log2) as y
+                        from mart.training_coverage_adj where okved_row_no = %s and check_log2 is not null)
+           select min(check_from) as check_from, max(check_to) as check_to, count(*) as regions, corr(x, y)::float8 as rank_corr
+             from r""", (section,)).fetchone()
+    return sections, section, {**adjusted, "check": check if check["regions"] else None}
 
 
 TOP_PROFESSIONS = 15
@@ -113,6 +141,18 @@ def _breakdown(conn, where: str, args: tuple, last_day, days: int) -> dict:
                                 "other": sum(r["vacancies"] for r in items[TOP_PROFESSIONS:]), "distinct": len(items)}
     return {"days": days, "from": first, "to": last_day, "totals": totals, "requirements": requirements,
             "professions": professions}
+
+
+@router.get("/map")
+def region_map(section: int | None = Query(None, ge=2, le=22), user: CurrentUser = Depends(analyst)) -> dict:
+    """Показатели субъектов для карты, те же, что в рейтинге предметного дашборда."""
+    with connection(user.role) as conn:
+        state = conn.execute("select * from mart.data_status").fetchone()
+        if not state or state["vacancies_last_complete_day"] is None:
+            return {"ready": False, "state": state}
+        sections, section, adjusted = _coverage_sections(conn, section)
+        regions, _ = _rating(conn, state["vacancies_last_complete_day"], section)
+    return {"ready": True, "state": state, "sections": sections, "section": section, "adjusted": adjusted, "regions": regions}
 
 
 @router.get("/subject")
@@ -196,17 +236,15 @@ def subject(territory: str = "RU", weeks: int = Query(26, ge=8, le=104), section
         coverage = conn.execute(
             """select g.okved_row_no, o.okved_section, o.name, g.trained::float8 as trained, g.dpo_vacancies,
                       g.trained_per_vacancy::float8 as trained_per_vacancy, g.base_per_vacancy::float8 as base_per_vacancy,
-                      g.log2_ratio::float8 as log2_ratio, g.rank_in_section, g.regions_in_section
+                      g.log2_ratio::float8 as log2_ratio, g.rank_in_section, g.regions_in_section,
+                      j.log2_ratio::float8 as adj_log2, j.std_error::float8 as adj_error, j.trained_avg::float8 as adj_trained,
+                      abs(j.log2_ratio) > 1.96 * j.std_error as adj_significant, j.check_log2::float8 as adj_check,
+                      j.demand_estimate::float8 as adj_demand, j.vacant_jobs::float8 as adj_vacant_jobs,
+                      j.rank_in_section as adj_rank, j.regions_in_section as adj_regions
                  from mart.training_coverage g join mart.dim_okved o on o.row_no = g.okved_row_no
+                 left join mart.training_coverage_adj j using (territory_code, okved_row_no)
                 where g.territory_code = %s order by g.dpo_vacancies desc""", (territory,)).fetchall()
-        sections = conn.execute(
-            """select g.okved_row_no, o.okved_section, o.name, count(*) filter (where g.kind = 'region') as regions,
-                      sum(g.dpo_vacancies) filter (where g.kind = 'region') as dpo_vacancies
-                 from mart.training_coverage g join mart.dim_okved o on o.row_no = g.okved_row_no
-                group by 1, 2, 3 having count(*) filter (where g.kind = 'region') > 0
-                order by dpo_vacancies desc""").fetchall()
-        if section is None or section not in {s["okved_row_no"] for s in sections}:
-            section = sections[0]["okved_row_no"] if sections else None
+        sections, section, adjusted = _coverage_sections(conn, section)
         regions, districts = _rating(conn, last, section)
         breakdown = _breakdown(conn, where, args, last, breakdown_days)
         labour = conn.execute(
@@ -257,7 +295,7 @@ def subject(territory: str = "RU", weeks: int = Query(26, ge=8, le=104), section
                  "last_day": anomaly_rows[0]["day"] if anomaly_rows else None}
     return {"ready": True, "territories": territories, "territory": current, "state": state, "refreshed_at": refreshed,
             "kpi": kpi, "weekly": weekly, "forecast": forecast, "alignment": alignment, "index": index,
-            "coverage": coverage, "sections": sections, "section": section, "breakdown": breakdown,
+            "coverage": coverage, "adjusted": adjusted, "sections": sections, "section": section, "breakdown": breakdown,
             "regions": regions, "districts": districts, "premium": premium, "anomalies": anomalies,
             "labour": {"latest": labour[0] if labour else None, "forecast": labour_forecast}}
 

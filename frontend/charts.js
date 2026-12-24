@@ -1,10 +1,11 @@
 // Графики ECharts и форматирование чисел.
 import { onMounted, onUnmounted } from '/static/vendor/vue.esm-browser.prod.js';
 
-export function themeColors() {
-  const css = getComputedStyle(document.documentElement);
+// Цвета берутся у элемента, если у раздела своя тема
+export function themeColors(el = document.documentElement) {
+  const css = getComputedStyle(el);
   const v = (name) => css.getPropertyValue(name).trim();
-  return { text: v('--text'), muted: v('--muted'), border: v('--border'), accent: v('--accent'), danger: v('--danger'), ok: v('--ok'), warn: v('--warn') || '#b7791f' };
+  return { text: v('--text'), surface: v('--surface'), muted: v('--muted'), border: v('--border'), accent: v('--accent'), danger: v('--danger'), ok: v('--ok'), warn: v('--warn') || '#b7791f', second: v('--second') || '#9fb3c8' };
 }
 
 // График создаётся при первой отрисовке и уничтожается вместе с компонентом

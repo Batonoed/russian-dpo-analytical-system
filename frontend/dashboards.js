@@ -5,6 +5,7 @@ import { themeColors, useChart, axisStyle, num, percent, change, formatDate, sho
 import { StatusBadge, formatDuration } from '/static/etl.js';
 import { PkUploadDialog } from '/static/pk_upload.js';
 import { Help } from '/static/ui.js';
+import { RegionMap, coverageText, coverageShort, coverageClass, adjShort, adjClass, adjTitle } from '/static/region_map.js';
 
 const FORECAST_COLOR = '#d97706';
 // Сокращения видов требований для оси графика
@@ -15,8 +16,33 @@ const REQUIREMENT_ABBR = {
 const SOURCE_COLORS = ['#1f6feb', '#2e7d32', '#8e44ad', '#d97706', '#0f9aa8', '#c62828'];
 
 // Предметный дашборд
+const sentence = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+
+// Краткие названия разделов ОКВЭД для подписей графиков, полные – в справке
+const SECTION_SHORT = {
+  A: 'Сельское хозяйство', B: 'Добыча ископаемых', C: 'Промышленность', D: 'Энергетика', E: 'Водоснабжение и отходы',
+  F: 'Строительство', G: 'Торговля', H: 'Транспорт', I: 'Гостиницы и питание', J: 'ИТ и связь', K: 'Финансы и страхование',
+  L: 'Недвижимость', M: 'Наука и проф. услуги', N: 'Административные услуги', O: 'Госуправление', P: 'Образование',
+  Q: 'Здравоохранение и соцуслуги', R: 'Культура и спорт', S: 'Прочие услуги',
+};
+
+// Доли в процентах, сверху разделы, где спрос больше обучения. Разделы, где обе доли меньше 1 %, складываются в одну строку
+function structureRows(alignment) {
+  const all = alignment.filter((r) => r.trained || r.dpo_vacancies)
+    .map((r) => ({ section: r.okved_section, name: sentence(r.name), label: SECTION_SHORT[r.okved_section] || r.okved_section,
+                   demand: (r.demand_share || 0) * 100, training: (r.training_share || 0) * 100,
+                   dpo_vacancies: r.dpo_vacancies || 0, trained: r.trained || 0 }));
+  const small = all.filter((r) => r.demand < 1 && r.training < 1);
+  if (small.length < 2) return all.sort((a, b) => (b.demand - b.training) - (a.demand - a.training));
+  const total = (key) => small.reduce((s, r) => s + r[key], 0);
+  const rest = { section: '', name: `Остальные разделы: ${small.map((r) => r.label).join(', ')}`, label: `Остальные (${small.length})`,
+                 demand: total('demand'), training: total('training'), dpo_vacancies: total('dpo_vacancies'), trained: total('trained') };
+  return [...all.filter((r) => !small.includes(r)).sort((a, b) => (b.demand - b.training) - (a.demand - a.training)), rest];
+}
+
 export const SubjectDashboardTab = {
-  components: { Help },
+  components: { Help, RegionMap },
+  emits: ['open'],
   setup() {
     const territory = ref((() => { try { return localStorage.getItem('dpo.subject.territory') || 'RU'; } catch { return 'RU'; } })());
     const weeks = ref(26);
@@ -112,23 +138,39 @@ export const SubjectDashboardTab = {
           label: { show: true, position: 'right', color: c.text, formatter: (p) => num(p.value) } }],
       });
 
-      const rows = [...d.alignment].filter(r => r.trained || r.dpo_vacancies).sort((a, b) => (a.gap ?? 0) - (b.gap ?? 0));
+      // «Гантель»: две точки раздела соединены, длина линии – разрыв долей
+      const rows = structureRows(d.alignment);
+      const pp = (v) => `${v > 0 ? '+' : v < 0 ? '−' : ''}${num(Math.abs(v), 1)}`;
+      const short = window.innerWidth < 700;
+      const dot = (key, name, color) => ({ name, type: 'scatter', symbolSize: 13, z: 3, cursor: 'default',
+        itemStyle: { color, borderColor: c.surface, borderWidth: 2 }, data: rows.map((r, i) => [r[key], i]) });
       drawOkved({
         animation: false,
-        grid: { left: 8, right: 24, top: 36, bottom: 8, containLabel: true },
-        legend: { top: 0, textStyle: { color: c.text } },
-        tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' },
+        grid: { left: 24, right: short ? 48 : 90, top: 40, bottom: 8, containLabel: true },
+        legend: { top: 0, left: 0, textStyle: { color: c.text }, data: ['Спрос на ДПО', 'Обучение (1-ПК)'], selectedMode: false },
+        tooltip: { trigger: 'axis', axisPointer: { type: 'shadow', shadowStyle: { color: c.muted, opacity: 0.12 } }, confine: true,
           formatter: (items) => {
-            const r = rows[items[0].dataIndex];
-            return `<b>${r.okved_section}. ${r.name}</b><br>Спрос ${percent(r.demand_share)} (${num(r.dpo_vacancies)} ДПО-вакансий)<br>`
-              + `Обучение ${percent(r.training_share)} (${num(r.trained)} чел.)<br>Разрыв ${r.gap === null ? '–' : (r.gap * 100).toFixed(1).replace('.', ',') + ' п.п.'}`;
+            const r = rows[items.find((x) => x.seriesType === 'scatter').data[1]];
+            return `<b>${r.section ? r.section + '. ' : ''}${r.name}</b><br>Спрос ${num(r.demand, 1)} % (${num(r.dpo_vacancies)} ДПО-вакансий)<br>`
+              + `Обучение ${num(r.training, 1)} % (${num(r.trained)} чел.)<br>Разрыв ${pp(r.demand - r.training)} п.п.`;
           } },
-        xAxis: { type: 'value', ...ax, axisLabel: { color: c.muted, formatter: (v) => `${v} %` } },
-        yAxis: { type: 'category', ...ax, splitLine: { show: false }, axisLabel: { color: c.muted, fontWeight: 600 },
-          data: rows.map(r => r.okved_section) },
+        xAxis: { type: 'value', min: 0, ...ax, axisLabel: { color: c.muted, formatter: (v) => `${v} %` } },
+        yAxis: [
+          { type: 'category', inverse: true, ...ax, splitLine: { show: false }, axisTick: { show: false }, axisLine: { show: false },
+            axisLabel: { color: c.text, fontSize: 13, interval: 0 }, data: rows.map((r) => short && r.section ? r.section : r.label) },
+          { type: 'category', inverse: true, position: 'right', axisTick: { show: false }, axisLine: { show: false }, splitLine: { show: false },
+            axisLabel: { color: c.muted, interval: 0 }, data: rows.map((r) => pp(r.demand - r.training) + (short ? '' : ' п.п.')) },
+        ],
         series: [
-          { name: 'Доля в спросе на ДПО', type: 'bar', data: rows.map(r => r.demand_share === null ? null : +(r.demand_share * 100).toFixed(2)), itemStyle: { color: c.accent } },
-          { name: 'Доля в обучении (1-ПК)', type: 'bar', data: rows.map(r => r.training_share === null ? null : +(r.training_share * 100).toFixed(2)), itemStyle: { color: '#8a94a6' } },
+          { type: 'custom', silent: true, z: 2, data: rows.map((r, i) => [i, r.demand, r.training]),
+            encode: { x: [1, 2], y: 0 },
+            renderItem: (_, a2) => {
+              const [x1, y] = a2.coord([a2.value(1), a2.value(0)]);
+              const [x2] = a2.coord([a2.value(2), a2.value(0)]);
+              return { type: 'line', shape: { x1, y1: y, x2, y2: y }, style: { stroke: c.muted, lineWidth: 3, opacity: 0.45 } };
+            } },
+          dot('demand', 'Спрос на ДПО', c.accent),
+          dot('training', 'Обучение (1-ПК)', '#d97706'),
         ],
       });
 
@@ -140,19 +182,20 @@ export const SubjectDashboardTab = {
       const floor = Math.min(-3, ...cov.filter(r => r.log2_ratio !== null).map(r => Math.floor(r.log2_ratio) - 1));
       const coverageChart = drawCoverage({
         animation: false,
-        grid: { left: 8, right: 24, top: 8, bottom: 8, containLabel: true },
+        grid: { left: 24, right: 24, top: 8, bottom: 8, containLabel: true },
         tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' },
           formatter: (items) => {
             const r = cov[items[0].dataIndex];
             return `<b>${r.okved_section}. ${r.name}</b><br>${coverageText(r.log2_ratio, r.trained === 0)}<br>`
               + `Обученных на ДПО-вакансию ${num(r.trained_per_vacancy, 1)}, у типичного субъекта ${num(r.base_per_vacancy, 1)}<br>`
               + `${num(r.trained)} обученных, ${num(r.dpo_vacancies)} ДПО-вакансий`
-              + (r.rank_in_section ? `<br>${r.rank_in_section}-е место из ${r.regions_in_section} (1 – наименьшая обеспеченность)` : '');
+              + (r.rank_in_section ? `<br>${r.rank_in_section}-е место из ${r.regions_in_section} (1 – наименьшая обеспеченность)` : '')
+              + (r.adj_log2 !== null ? `<br>С поправкой на охват портала ${adjShort(r)}, ${r.adj_rank}-е место из ${r.adj_regions}` : '');
           } },
         xAxis: { type: 'value', min: floor, max: (v) => Math.max(3, Math.ceil(v.max)), interval: 1, ...ax,
           axisLabel: { color: c.muted, formatter: (v) => v === 0 ? '×1' : v > 0 ? `×${2 ** v}` : `÷${2 ** -v}` } },
         yAxis: { type: 'category', ...ax, splitLine: { show: false },
-          data: cov.map(r => r.okved_section) },
+          data: cov.map(r => SECTION_SHORT[r.okved_section] || r.okved_section) },
         series: [{ name: 'Обеспеченность', type: 'bar', barMaxWidth: 22,
           data: cov.map(r => ({ value: r.log2_ratio === null ? floor : +r.log2_ratio.toFixed(3),
             itemStyle: { color: r.log2_ratio === null || r.log2_ratio < -0.263 ? c.danger : r.log2_ratio > 0.263 ? c.ok : c.muted },
@@ -162,17 +205,18 @@ export const SubjectDashboardTab = {
       coverageChart?.resize();
     }
 
-    // В пределах ±20 % – «на уровне типичного субъекта»
-    function coverageText(log2, zero = false) {
-      if (zero) return 'обученных по 1-ПК нет';
-      if (log2 === null || log2 === undefined) return '–';
-      const f = 2 ** log2;
-      if (Math.abs(log2) < 0.263) return 'на уровне типичного субъекта';
-      return f < 1 ? `в ${num(1 / f, 1)} раза меньше типичного субъекта` : `в ${num(f, 1)} раза больше типичного субъекта`;
-    }
-    const coverageShort = (r) => r.coverage_zero ? '0' : r.coverage_log2 === null || r.coverage_log2 === undefined ? '–' : `×${num(2 ** r.coverage_log2, 2)}`;
-    const coverageClass = (v) => v === null || v === undefined ? '' : v < -0.263 ? 'text-danger' : v > 0.263 ? 'text-ok' : '';
     const mainCoverage = computed(() => data.value?.coverage?.[0] || null);
+    // Подробности карточки «Обеспеченность обучением», на самой карточке только число
+    const coverageHelp = computed(() => {
+      const r = mainCoverage.value;
+      const lines = ['Число обученных по 1-ПК на одну ДПО-вакансию, делённое на то же число у типичного субъекта (медианы). Берётся раздел ОКВЭД с наибольшим спросом.'];
+      if (r) {
+        lines.push(`Раздел ${r.okved_section}. ${sentence(r.name)}`);
+        lines.push(`Обучения ${coverageText(r.log2_ratio, r.trained === 0)}` + (r.rank_in_section ? `, ${r.rank_in_section}-е место из ${r.regions_in_section} (1 – наименьшая обеспеченность).` : '.'));
+        if (r.adj_log2 !== null) lines.push(`С поправкой на охват портала ${adjShort(r)}, ${r.adj_rank}-е место из ${r.adj_regions}. ${sentence(adjTitle(r))}.`);
+      }
+      return lines.join('\n\n');
+    });
     const professions = computed(() => {
       const b = data.value?.breakdown;
       if (!b) return null;
@@ -183,10 +227,11 @@ export const SubjectDashboardTab = {
     });
     function setBreakdownDays(days) { breakdownDays.value = days; load(); }
     // Расшифровка букв разделов на графике обеспеченности
-    const coverageLegend = computed(() => [...(data.value?.coverage || [])]
-      .sort((a, b) => a.okved_section.localeCompare(b.okved_section)));
-    const okvedLegend = computed(() => [...(data.value?.alignment || [])].filter(r => r.trained || r.dpo_vacancies)
-      .sort((a, b) => a.okved_section.localeCompare(b.okved_section)));
+    const coverageLegend = computed(() => '\n\n' + [...(data.value?.coverage || [])]
+      .sort((a, b) => a.okved_section.localeCompare(b.okved_section)).map(r => `${r.okved_section} – ${sentence(r.name)}`).join('\n'));
+    const okvedHelp = computed(() => 'Полные названия разделов ОКВЭД\n\n' + [...(data.value?.alignment || [])]
+      .filter(r => r.trained || r.dpo_vacancies).sort((a, b) => a.okved_section.localeCompare(b.okved_section))
+      .map(r => `${r.okved_section} – ${sentence(r.name)}`).join('\n'));
     const mainRequirement = computed(() => {
       const b = data.value?.breakdown;
       const top = b ? [...b.requirements].filter(r => r.feature === 'dpo').sort((x, y) => y.vacancies - x.vacancies)[0] : null;
@@ -207,7 +252,7 @@ export const SubjectDashboardTab = {
       const rows = ratingLevel.value === 'region' ? data.value.regions : data.value.districts;
       const k = sort.key;
       return [...rows].map(r => ({ ...r, change_28d: r.dpo_prev_28d ? (r.dpo_28d - r.dpo_prev_28d) / r.dpo_prev_28d : null,
-                                   coverage_sort: r.coverage_zero ? -99 : r.coverage_log2 }))
+                                   coverage_sort: r.coverage_zero ? -99 : r.coverage_log2, adj_sort: r.adj_zero ? -99 : r.adj_log2 }))
         .sort((a, b) => {
           const x = a[k]; const y = b[k];
           if (x === null || x === undefined) return 1;
@@ -217,7 +262,7 @@ export const SubjectDashboardTab = {
         });
     });
     // Обеспеченность сортируется по возрастанию, сначала дефицит обучения
-    function sortBy(key) { if (sort.key === key) sort.desc = !sort.desc; else { sort.key = key; sort.desc = !['name', 'coverage_sort'].includes(key); } }
+    function sortBy(key) { if (sort.key === key) sort.desc = !sort.desc; else { sort.key = key; sort.desc = !['name', 'coverage_sort', 'adj_sort'].includes(key); } }
     const arrow = (key) => sort.key === key ? (sort.desc ? ' ↓' : ' ↑') : '';
     const deltaClass = (v) => v === null || v === undefined ? '' : v > 0 ? 'up' : v < 0 ? 'down' : '';
 
@@ -236,8 +281,8 @@ export const SubjectDashboardTab = {
     onMounted(load);
     return { territory, weeks, section, data, error, busy, load, select, ratingLevel, rating, sortBy, arrow, sort, deltaClass,
              reportUrl, print, premiumRows,
-             coverageText, coverageShort, coverageClass, mainCoverage, sectionName,
-             breakdownDays, setBreakdownDays, profFeature, professions, mainRequirement, topProfession, REQUIREMENT_ABBR, okvedLegend, coverageLegend,
+             coverageText, coverageShort, coverageClass, adjShort, adjClass, adjTitle, mainCoverage, sectionName,
+             breakdownDays, setBreakdownDays, profFeature, professions, mainRequirement, topProfession, REQUIREMENT_ABBR, okvedHelp, coverageHelp, coverageLegend, sentence,
              trendEl, okvedEl, coverageEl, requirementsEl, num, percent, change, formatDate, formatDateTime };
   },
   template: `
@@ -272,21 +317,21 @@ export const SubjectDashboardTab = {
             <div class="kpi-value">{{ percent(data.kpi.dpo_share_week) }}</div>
             <div class="kpi-sub muted">неделей ранее {{ percent(data.kpi.dpo_share_prev_week) }}</div>
           </div>
-          <div class="kpi-card" title="Устойчивее недельного показателя. Место считается среди субъектов или округов по числу ДПО-вакансий">
-            <div class="kpi-title">ДПО-вакансии за 28 дней</div>
+          <div class="kpi-card">
+            <div class="kpi-title">ДПО-вакансии за 28 дней&nbsp;<Help text="Устойчивее недельного показателя. Место считается среди субъектов или округов по числу ДПО-вакансий." /></div>
             <div class="kpi-value">{{ num(data.kpi.dpo_28d) }}</div>
             <div class="kpi-sub"><span class="delta" :class="deltaClass(data.kpi.dpo_28d_change)">{{ change(data.kpi.dpo_28d_change) }}</span> к прошлым 28 дням</div>
             <div class="kpi-sub muted" v-if="data.kpi.dpo_28d_rank">{{ data.kpi.dpo_28d_rank }}-е место из {{ data.kpi.dpo_28d_peers }} {{ data.territory.kind === 'region' ? 'субъектов' : 'округов' }}</div>
             <div class="kpi-sub muted" v-else>все субъекты</div>
           </div>
-          <div class="kpi-card" title="Все новые вакансии на портале, с требованием обучения и без него">
-            <div class="kpi-title">Все новые вакансии за неделю</div>
+          <div class="kpi-card">
+            <div class="kpi-title">Все новые вакансии за неделю&nbsp;<Help text="Все новые вакансии на портале, с требованием обучения и без него." /></div>
             <div class="kpi-value">{{ num(data.kpi.vacancies_week) }}</div>
             <div class="kpi-sub"><span class="delta" :class="deltaClass(data.kpi.vacancies_week_change)">{{ change(data.kpi.vacancies_week_change) }}</span> к прошлой неделе</div>
             <div class="kpi-sub muted">портал «Работа России»</div>
           </div>
-          <div class="kpi-card" title="Удостоверения рабочих профессий, группа по электробезопасности, аттестация НАКС и по промышленной безопасности. Вакансии, где требуется и ДПО, не учитываются">
-            <div class="kpi-title">Профобучение и допуски за неделю</div>
+          <div class="kpi-card">
+            <div class="kpi-title">Профобучение и допуски за неделю&nbsp;<Help text="Удостоверения рабочих профессий, группа по электробезопасности, аттестация НАКС и по промышленной безопасности. Вакансии, где требуется и ДПО, не учитываются." /></div>
             <div class="kpi-value">{{ num(data.kpi.training_week) }}</div>
             <div class="kpi-sub muted">{{ percent(data.kpi.training_share_week) }} вакансий, неделей ранее {{ num(data.kpi.training_prev_week) }}</div>
           </div>
@@ -299,8 +344,8 @@ export const SubjectDashboardTab = {
             </template>
             <template v-else><div class="kpi-value muted">–</div><div class="kpi-sub muted">прогноз строится для РФ, округов и крупных субъектов</div></template>
           </div>
-          <div class="kpi-card" title="Ошибка недельных сумм прогноза на проверке по истории (WAPE) и выигрыш выбранной модели против базовой">
-            <div class="kpi-title">Точность прогноза</div>
+          <div class="kpi-card">
+            <div class="kpi-title">Точность прогноза&nbsp;<Help text="Ошибка недельных сумм прогноза на проверке по истории (WAPE) и выигрыш выбранной модели против базовой." /></div>
             <template v-if="data.forecast && data.forecast.wape_week !== null">
               <div class="kpi-value">{{ percent(data.forecast.wape_week, 0) }}</div>
               <div class="kpi-sub">ошибка недельных сумм</div>
@@ -309,20 +354,20 @@ export const SubjectDashboardTab = {
             </template>
             <template v-else><div class="kpi-value muted">–</div><div class="kpi-sub muted">прогноз строится для РФ, округов и крупных субъектов</div></template>
           </div>
-          <div class="kpi-card" title="Обученных по 1-ПК на одну ДПО-вакансию относительно типичного субъекта (медианы) в том же разделе ОКВЭД. Берётся раздел с наибольшим спросом">
-            <div class="kpi-title">Обеспеченность обучением</div>
+          <div class="kpi-card">
+            <div class="kpi-title">Обеспеченность обучением&nbsp;<Help :text="coverageHelp" /></div>
             <template v-if="mainCoverage">
-              <div class="kpi-value" :class="coverageClass(mainCoverage.log2_ratio)">{{ mainCoverage.trained === 0 ? '0' : '×' + num(2 ** mainCoverage.log2_ratio, 2) }}</div>
-              <div class="kpi-sub">{{ coverageText(mainCoverage.log2_ratio, mainCoverage.trained === 0) }}</div>
-              <div class="kpi-sub muted">{{ mainCoverage.okved_section }}. {{ mainCoverage.name }}<template v-if="mainCoverage.rank_in_section">, {{ mainCoverage.rank_in_section }}-е место из {{ mainCoverage.regions_in_section }}</template></div>
+              <div class="kpi-value" :class="coverageClass(mainCoverage.trained === 0 ? -99 : mainCoverage.log2_ratio)">{{ mainCoverage.trained === 0 ? '0' : '×' + num(2 ** mainCoverage.log2_ratio, 2) }}</div>
+              <div class="kpi-sub">к типичному субъекту, раздел {{ mainCoverage.okved_section }}</div>
+              <div class="kpi-sub muted" v-if="mainCoverage.adj_log2 !== null || mainCoverage.adj_zero">с поправкой на охват <b :class="adjClass(mainCoverage)">{{ adjShort(mainCoverage) }}</b></div>
             </template>
             <template v-else>
               <div class="kpi-value muted">–</div>
               <div class="kpi-sub muted">{{ data.territory.kind === 'country' ? 'Сравниваются субъекты и округа, выберите территорию' : 'Мало ДПО-вакансий или нет данных 1-ПК' }}</div>
             </template>
           </div>
-          <div class="kpi-card" title="Самое частое требование среди ДПО-вакансий за период блока «Что требуют работодатели». Вакансия с несколькими требованиями учитывается по каждому">
-            <div class="kpi-title">Главный вид требования</div>
+          <div class="kpi-card">
+            <div class="kpi-title">Главный вид требования&nbsp;<Help text="Самое частое требование среди ДПО-вакансий за период блока «Что требуют работодатели». Вакансия с несколькими требованиями учитывается по каждому." /></div>
             <template v-if="mainRequirement">
               <div class="kpi-value">{{ percent(mainRequirement.share, 0) }}</div>
               <div class="kpi-sub">{{ mainRequirement.name }}</div>
@@ -330,8 +375,8 @@ export const SubjectDashboardTab = {
             </template>
             <template v-else><div class="kpi-value muted">–</div><div class="kpi-sub muted">нет ДПО-вакансий за период</div></template>
           </div>
-          <div class="kpi-card" title="Профессия с наибольшим числом ДПО-вакансий за период блока «Что требуют работодатели»">
-            <div class="kpi-title">Востребованная профессия</div>
+          <div class="kpi-card">
+            <div class="kpi-title">Востребованная профессия&nbsp;<Help text="Профессия с наибольшим числом ДПО-вакансий за период блока «Что требуют работодатели»." /></div>
             <template v-if="topProfession">
               <div class="kpi-value">{{ percent(topProfession.share, 1) }}</div>
               <div class="kpi-sub">{{ topProfession.profession }}</div>
@@ -348,6 +393,10 @@ export const SubjectDashboardTab = {
             <div class="kpi-sub muted">{{ formatDate(data.labour.latest.period) }}<template v-if="data.labour.forecast">, прогноз на {{ formatDate(data.labour.forecast.day) }} {{ num(data.labour.forecast.yhat, 1) }} %</template></div>
           </div>
         </div>
+
+        <RegionMap :regions="data.regions" :section-name="sectionName" :selected="territory" @select="select">
+          <button @click="$emit('open', 'region-map')">На всю ширину</button>
+        </RegionMap>
 
         <div class="card">
           <h3>Новые вакансии с требованием ДПО по неделям</h3>
@@ -441,13 +490,10 @@ export const SubjectDashboardTab = {
         </div>
 
         <div class="dash-grid">
-          <div class="card">
+          <div class="card fill">
             <h3>Обеспеченность обучением по разделам ОКВЭД</h3>
             <div v-show="data.coverage.length" ref="coverageEl" class="chart"></div>
-            <ul class="abbr-list" v-if="coverageLegend.length">
-              <li v-for="r in coverageLegend" :key="r.okved_section"><b>{{ r.okved_section }}</b> – {{ r.name.charAt(0).toUpperCase() + r.name.slice(1) }}</li>
-            </ul>
-            <p class="hint chart-note" v-if="data.coverage.length">Обученные на одну ДПО-вакансию, ×1 у типичного субъекта.<Help :text="'Число обученных по 1-ПК на одну ДПО-вакансию сравнивается с типичным субъектом (медианой субъектов) в том же разделе. ÷2 означает вдвое меньше. Учитываются разделы, где за год не менее ' + (data.state.coverage_min_vacancies || 30) + ' ДПО-вакансий и таких субъектов по России не менее 5. Сверху разделы с наибольшим спросом.'" /></p>
+            <p class="hint chart-note" v-if="data.coverage.length">Обученные на одну ДПО-вакансию, ×1 у типичного субъекта.<Help :text="'Число обученных по 1-ПК на одну ДПО-вакансию сравнивается с типичным субъектом (медианой субъектов) в том же разделе. ÷2 означает вдвое меньше. Учитываются разделы, где за год не менее ' + (data.state.coverage_min_vacancies || 30) + ' ДПО-вакансий и таких субъектов по России не менее 5. Сверху разделы с наибольшим спросом.' + coverageLegend" /></p>
             <p class="hint" v-else-if="data.territory.kind === 'country'">Для России не считается, выберите территорию.</p>
             <p class="hint" v-else>Для территории нет разделов с достаточным числом ДПО-вакансий или данных 1-ПК.</p>
           </div>
@@ -470,6 +516,7 @@ export const SubjectDashboardTab = {
                   <th class="clickable num" @click="sortBy('change_28d')">Изм.{{ arrow('change_28d') }}</th>
                   <th class="clickable num" @click="sortBy('dpo_share')">Доля ДПО{{ arrow('dpo_share') }}</th>
                   <th class="clickable num" @click="sortBy('coverage_sort')" title="Обученных на ДПО-вакансию относительно типичного субъекта в выбранном разделе">Обеспеч.{{ arrow('coverage_sort') }}</th>
+                  <th class="clickable num" v-if="data.adjusted && ratingLevel === 'region'" @click="sortBy('adj_sort')" title="Обеспеченность с поправкой на разный охват субъектов порталом">С попр.{{ arrow('adj_sort') }}</th>
                 </tr></thead>
                 <tbody>
                   <tr v-for="r in rating" :key="r.code" class="clickable" :class="{ selected: r.code === territory }" @click="select(r.code)">
@@ -479,20 +526,19 @@ export const SubjectDashboardTab = {
                     <td class="num">{{ percent(r.dpo_share) }}</td>
                     <td class="num" :class="coverageClass(r.coverage_zero ? -99 : r.coverage_log2)"
                         :title="r.coverage_log2 === null && !r.coverage_zero ? 'Мало ДПО-вакансий в разделе или нет данных 1-ПК' : coverageText(r.coverage_log2, r.coverage_zero) + (r.rank_in_section ? ', ' + r.rank_in_section + '-е место' : '')">{{ coverageShort(r) }}</td>
+                    <td class="num" v-if="data.adjusted && ratingLevel === 'region'" :class="adjClass(r)" :title="adjTitle(r)">{{ adjShort(r) }}</td>
                   </tr>
                 </tbody>
               </table>
             </div>
-            <p class="hint chart-note">Красный: ниже типичного более чем на 20 %, зелёный: выше.<Help :text="'Щелчок по строке открывает территорию. Обеспеченность показана в разделе «' + sectionName + '». Прочерк означает, что в разделе за год меньше ' + (data.state.coverage_min_vacancies || 30) + ' ДПО-вакансий.'" /></p>
+            <p class="hint chart-note">Красный: ниже типичного более чем на 20 %, зелёный: выше.<template v-if="data.adjusted && ratingLevel === 'region'"> Серое число с поправкой: отличие в пределах погрешности.</template><Help :text="'Щелчок по строке открывает территорию. Обеспеченность показана в разделе «' + sectionName + '». Прочерк означает, что в разделе за год меньше ' + (data.state.coverage_min_vacancies || 30) + ' ДПО-вакансий.'" /></p>
           </div>
         </div>
 
         <div class="card">
-          <h3>Структура спроса на ДПО и обучения по разделам ОКВЭД</h3>
-          <div ref="okvedEl" class="chart tall"></div>
-          <ul class="abbr-list columns" v-if="okvedLegend.length">
-            <li v-for="r in okvedLegend" :key="r.okved_row_no"><b>{{ r.okved_section }}</b> – {{ r.name.charAt(0).toUpperCase() + r.name.slice(1) }}</li>
-          </ul>
+          <h3>Где спрос на ДПО расходится с обучением</h3>
+          <p class="hint">Доля отрасли в ДПО-вакансиях и среди обученных. Справа разница в процентных пунктах.<Help :text="okvedHelp" /></p>
+          <div ref="okvedEl" class="chart structure"></div>
           <p class="hint chart-note" v-if="data.index">Различие структур {{ data.index.mismatch_index === null ? '–' : num(data.index.mismatch_index, 2) }} (0 совпадают, 1 не пересекаются).<Help :text="'Спрос: ДПО-вакансии с ' + formatDate(data.index.demand_from) + ' по ' + formatDate(data.index.demand_to) + '. Обучение: свод 1-ПК за ' + data.index.training_year + ' год (повышение квалификации и переподготовка). Доли разделов отражают прежде всего практику составления вакансий. В здравоохранении требование аккредитации указывается почти всегда, в других отраслях требование ДПО пишут редко.'" /></p>
           <p class="hint" v-else>Нет данных 1-ПК для территории.</p>
         </div>
@@ -505,6 +551,11 @@ export const SubjectDashboardTab = {
           <p><b>Обеспеченность обучением</b> – число обученных по 1-ПК на одну ДПО-вакансию за год в субъекте (округе), делённое на то же число у типичного субъекта (медианы субъектов) в том же разделе ОКВЭД.
             Сравнение внутри раздела корректно, потому что практика указывать требование ДПО в вакансиях одинакова для всех субъектов. Показатель устойчив к сопоставлению сфер вакансий с ОКВЭД, окну спроса и правилам словаря, это проверено.
             База сравнения – типичный субъект, а не Россия в целом. 1-ПК учитывает обучение по месту отчитывающейся организации, и головные организации в Москве отчитываются за работников по всей стране.</p>
+          <p><b>Поправка на охват портала</b>. «Работа России» охватывает субъекты по-разному, Москва представлена в несколько раз слабее типичного субъекта. Поэтому спрос оценивается как вакантные места по данным Росстата, умноженные на долю вакансий портала с требованием ДПО. Обучение берётся в среднем за три года, так как отчётность 1-ПК меняется от года к году.
+            <template v-if="data.adjusted">Вакантные места и вакансии с {{ formatDate(data.adjusted.demand_from) }} по {{ formatDate(data.adjusted.demand_to) }}, обучение за {{ data.adjusted.training_from }}–{{ data.adjusted.training_to }} годы.</template>
+            Росстат не обследует малый бизнес, ошибка обследования в интервал не входит. Показатель считается для субъектов.</p>
+          <p><b>Погрешность и проверка</b>. Интервал 95 % учитывает число обученных и вакансий и колебания обучения по годам. Если он включает типичный субъект, отличие считается недоказанным: число в таблице серое, субъект на карте заштрихован.
+            <template v-if="data.adjusted?.check">Вакансии до начала ежедневного сбора неполны, поэтому показатель пересчитан с долей требования ДПО за полные месяцы, с {{ formatDate(data.adjusted.check.check_from) }} по {{ formatDate(data.adjusted.check.check_to) }}. В разделе «{{ sectionName }}» сравнили {{ data.adjusted.check.regions }} субъектов, корреляция рангов {{ num(data.adjusted.check.rank_corr, 2) }} (1 – порядок совпал).</template></p>
           <p><b>Различие структуры обучения и спроса</b> – половина суммы модулей разностей долей разделов ОКВЭД в спросе на ДПО и в обучении. Показывается справочно.
             Около 80 % ДПО-вакансий приходится на здравоохранение, поэтому показатель отражает в основном долю медицины в спросе, а не нехватку обучения.</p>
           <p><b>Ограничение данных.</b> История вакансий до начала ежедневного сбора (16.09.2026) восстановлена по дате публикации вакансий из первого среза и занижена тем сильнее, чем дальше в прошлое.

@@ -24,6 +24,7 @@ TABS: dict[str, list[dict[str, str]]] = {
     ],
     "analyst": [
         {"id": "subject-dashboard", "title": "Предметный дашборд"},
+        {"id": "region-map", "title": "Карта субъектов"},
         {"id": "pk", "title": "Своды 1-ПК"},
         {"id": "forecast", "title": "Прогноз"},
         {"id": "marts", "title": "Витрины"},

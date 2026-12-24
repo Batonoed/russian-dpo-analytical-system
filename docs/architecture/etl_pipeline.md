@@ -19,7 +19,7 @@ flowchart TB
         api["FastAPI<br/>src/dpo_monitor/api/*"]
         sched["Scheduler<br/>etl/scheduler.py<br/>(APScheduler, фоновый поток)"]
         runner["Runner<br/>etl/runner.py<br/>очередь + пул потоков (2 воркера)"]
-        sources["Источники<br/>etl/sources/*.py<br/>cbr_key_rate, minobr_1pk,<br/>trudvsem_vacancies, prod_calendar,<br/>rosstat_labour"]
+        sources["Источники<br/>etl/sources/*.py<br/>cbr_key_rate, minobr_1pk,<br/>trudvsem_vacancies, prod_calendar,<br/>rosstat_labour, rosstat_vacant"]
         forecast["forecast/service.py<br/>forecast/labour.py"]
         quality["meta.run_quality_checks<br/>mart.refresh_all()"]
     end

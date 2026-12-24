@@ -203,22 +203,39 @@ def _premium(book: Workbook, data: dict) -> None:
     _finish(sheet)
 
 
+def _significance(row: dict) -> str:
+    if row.get("adj_significant") is None:
+        return "–"
+    return "есть" if row["adj_significant"] else "в пределах погрешности"
+
+
 def _coverage(book: Workbook, data: dict) -> None:
     sheet = _sheet(book, "Обеспеченность по ОКВЭД",
                    ["Раздел ОКВЭД", "Название", "ДПО-вакансий", "Обучено, человек", "Обучено на одну вакансию",
-                    "Типичный субъект раздела", "Обеспеченность, log2", "Место в разделе"],
-                   [14, 46, 16, 18, 24, 24, 20, 18])
+                    "Типичный субъект раздела", "Обеспеченность, log2", "Место в разделе",
+                    "С поправкой на охват, log2", "Стандартная ошибка", "Отличие от типичного", "Место с поправкой",
+                    "По полным месяцам сбора, log2"],
+                   [14, 46, 16, 18, 24, 24, 20, 18, 24, 18, 24, 18, 26])
     for row in data["coverage"]:
         sheet.append([row["okved_section"], row["name"], row["dpo_vacancies"],
                       None if row["trained"] is None else round(row["trained"]),
                       None if row["trained_per_vacancy"] is None else round(row["trained_per_vacancy"], 2),
                       None if row["base_per_vacancy"] is None else round(row["base_per_vacancy"], 2),
                       None if row["log2_ratio"] is None else round(row["log2_ratio"], 2),
-                      f"{row['rank_in_section']} из {row['regions_in_section']}" if row["rank_in_section"] else "–"])
+                      f"{row['rank_in_section']} из {row['regions_in_section']}" if row["rank_in_section"] else "–",
+                      None if row.get("adj_log2") is None else round(row["adj_log2"], 2),
+                      None if row.get("adj_error") is None else round(row["adj_error"], 2),
+                      _significance(row), f"{row['adj_rank']} из {row['adj_regions']}" if row.get("adj_rank") else "–",
+                      None if row.get("adj_check") is None else round(row["adj_check"], 2)])
     sheet.append([])
     if data["coverage"]:
         sheet.append(["Обеспеченность – двоичный логарифм отношения обученных на одну ДПО-вакансию к типичному субъекту "
                       "того же раздела. Ноль – как у типичного субъекта, плюс один – вдвое больше, минус один – вдвое меньше."])
+        sheet.append(["Поправка учитывает, что портал «Работа России» по-разному охватывает субъекты. Спрос оценён по вакантным "
+                      "местам Росстата и доле вакансий портала с требованием ДПО, обучение взято в среднем за три года."])
+        sheet.append(["Стандартная ошибка учитывает число вакансий и обученных и колебания обучения по годам. «В пределах погрешности» "
+                      "означает, что 95 %-й интервал включает типичный субъект. Последний столбец – проверка с долей вакансий "
+                      "с требованием ДПО за полные месяцы ежедневного сбора."])
     else:
         sheet.append(["Обеспеченность считается для субъектов и федеральных округов относительно типичного субъекта "
                       "раздела ОКВЭД. Для России в целом сравнивать не с чем, поэтому показатель не определён."])
@@ -230,10 +247,12 @@ def _rating(book: Workbook, data: dict) -> None:
     title = f"раздел {section['okved_section']}" if section else "выбранный раздел"
     sheet = _sheet(book, "Рейтинг территорий",
                    ["Территория", "Вид", "ДПО-вакансий за 28 дней", "Изменение", "Доля ДПО в вакансиях",
-                    f"Обеспеченность, {title}"], [42, 18, 24, 16, 22, 30])
+                    f"Обеспеченность, {title}",
+                    "С поправкой на охват", "Отличие от типичного"], [42, 18, 24, 16, 22, 30, 24, 24])
     for kind, rows in (("субъект", data["regions"]), ("федеральный округ", data["districts"])):
         for row in sorted(rows, key=lambda r: r["dpo_28d"], reverse=True):
             change = (row["dpo_28d"] - row["dpo_prev_28d"]) / row["dpo_prev_28d"] if row.get("dpo_prev_28d") else None
             sheet.append([row["name"], kind, row["dpo_28d"], _share(change), _share(row.get("dpo_share")),
-                          None if row.get("coverage_log2") is None else round(row["coverage_log2"], 2)])
+                          None if row.get("coverage_log2") is None else round(row["coverage_log2"], 2),
+                          None if row.get("adj_log2") is None else round(row["adj_log2"], 2), _significance(row)])
     _finish(sheet)

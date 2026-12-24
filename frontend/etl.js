@@ -89,6 +89,10 @@ export const SourcesTab = {
         { params: { force: true }, title: 'Разобрать книги Росстата повторно',
           text: 'Повторный разбор файла после обновления программы.' },
       ],
+      rosstat_vacant: [
+        { params: { years: [2024, 2025] }, title: 'Вакантные места за выбранные годы',
+          text: 'Кварталы указанных лет, в ЕМИСС с 2017 года.' },
+      ],
       trudvsem_vacancies: [
         { params: { import_dir: 'C:\\User Data\\Универ\\4-ый курс\\Проект\\dpo-monitor\\data\\collector\\trudvsem' }, title: 'Импорт файлов сборщика',
           text: 'Импорт файлов сборщика, загруженные пропускаются.' },

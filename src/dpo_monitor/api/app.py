@@ -8,7 +8,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from dpo_monitor import __version__, paths
-from dpo_monitor.api import admin, auth, backup, dashboards, data, etl, forecast, marker_review, pk, quality
+from dpo_monitor.api import admin, auth, backup, dashboards, data, etl, forecast, guest, marker_review, pk, quality
 from dpo_monitor.api.deps import csrf_protect
 
 log = logging.getLogger(__name__)
@@ -27,6 +27,7 @@ def create_app() -> FastAPI:
     app.include_router(forecast.router)
     app.include_router(dashboards.router)
     app.include_router(pk.router)
+    app.include_router(guest.router)
 
     @app.get("/api/health")
     def health() -> dict:
