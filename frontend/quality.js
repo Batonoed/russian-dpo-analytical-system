@@ -1,5 +1,5 @@
 // Вкладки методиста. Проверки качества, карантин, версии бланка 1-ПК.
-import { ref, reactive, computed, onMounted } from '/static/vendor/vue.esm-browser.prod.js';
+import { ref, reactive, computed, watch, onMounted } from '/static/vendor/vue.esm-browser.prod.js';
 import { api, formatDateTime } from '/static/api.js';
 import { decimal, formatDate, hours, percent, plural } from '/static/charts.js';
 import { Help, Drawer, ask } from '/static/ui.js';
@@ -71,13 +71,17 @@ function snapshotLines(snapshot) {
 // Витрины пересчитываются в фоне, одним расчётом на серию решений
 const REFRESH_NOTE = 'Витрины обновятся через несколько минут.';
 
+const PAGE = 100;  // строк на странице
+const toTop = () => window.scrollTo(0, 0);  // кнопки листания под таблицей, новая страница читается сверху
+
 // Проверки качества
 export const QualityTab = {
   components: { Badge, Help, Drawer },
   setup() {
     const rules = ref([]);
     const runs = ref([]);
-    const filter = reactive({ type: '', origin: 'builtin', problemsOnly: false });
+    const filter = reactive({ type: '', origin: '', problemsOnly: false });
+    const from = ref(0);  // первая строка показанной страницы
     const selected = ref(null);
     const history = ref([]);
     const error = ref('');
@@ -87,21 +91,22 @@ export const QualityTab = {
     async function load() {
       error.value = '';
       try {
-        const q = new URLSearchParams();
-        if (filter.type) q.set('check_type', filter.type);
-        if (filter.origin) q.set('origin', filter.origin);
-        [rules.value, runs.value] = await Promise.all([api('GET', `/api/quality/rules?${q}`), api('GET', '/api/quality/runs?limit=10')]);
+        [rules.value, runs.value] = await Promise.all([api('GET', '/api/quality/rules'), api('GET', '/api/quality/runs?limit=10')]);
       } catch (e) { error.value = e.message; }
     }
     const violated = (r) => r.is_enabled && ['failed', 'warning'].includes(r.last_status);  // итог отключённого правила не действует
-    const shown = computed(() => filter.problemsOnly ? rules.value.filter(violated) : rules.value);
+    const shown = computed(() => rules.value.filter((r) => (!filter.type || r.check_type === filter.type)
+      && (!filter.origin || r.origin === filter.origin) && (!filter.problemsOnly || violated(r))));
+    const page = computed(() => shown.value.slice(from.value, from.value + PAGE));
+    watch(filter, () => { from.value = 0; });
+    // Плитки считаются по всем правилам, отбор в таблице на них не влияет
     const byType = computed(() => {
       const acc = {};
       for (const r of rules.value) {
         if (!r.is_enabled) continue;
-        const t = (acc[r.check_type] ||= { total: 0, failed: 0 });
+        const t = (acc[r.check_type] ||= { total: 0, failed: 0, tone: '' });
         t.total += 1;
-        if (violated(r)) t.failed += 1;
+        if (violated(r)) { t.failed += 1; if (t.tone !== 'text-danger') t.tone = r.last_status === 'failed' ? 'text-danger' : 'text-warn'; }
       }
       return acc;
     });
@@ -122,7 +127,7 @@ export const QualityTab = {
       try { history.value = await api('GET', `/api/quality/rules/${rule.code}/results?limit=20`); } catch (e) { error.value = e.message; }
     }
     onMounted(load);
-    return { rules, runs, filter, shown, byType, selected, history, error, notice, busy, load, runChecks, toggle, open,
+    return { rules, runs, filter, shown, page, from, PAGE, toTop, byType, selected, history, error, notice, busy, load, runChecks, toggle, open,
              CHECK_TYPES, RESULT, formatDateTime, num, measured, ruleTitle, detailLines };
   },
   template: `
@@ -134,12 +139,12 @@ export const QualityTab = {
       <p v-if="notice" class="notice">{{ notice }}</p>
       <div class="kpi-row">
         <div v-for="(title, code) in CHECK_TYPES" :key="code" class="kpi clickable" :class="{ active: filter.type === code }"
-             @click="filter.type = filter.type === code ? '' : code; filter.origin = ''; load()">
-          <span :class="{ 'text-danger': byType[code]?.failed }">{{ byType[code]?.failed ?? 0 }}</span>из {{ byType[code]?.total ?? 0 }} с нарушениями<b>{{ title }}</b>
+             @click="filter.type = filter.type === code ? '' : code; filter.origin = ''">
+          <span :class="byType[code]?.tone">{{ byType[code]?.failed ?? 0 }}</span>из {{ byType[code]?.total ?? 0 }} с нарушениями<b>{{ title }}</b>
         </div>
       </div>
       <div class="filters">
-        <label>Происхождение<select v-model="filter.origin" @change="load">
+        <label>Происхождение<select v-model="filter.origin">
           <option value="">все правила</option><option value="builtin">встроенные</option><option value="form_caption">из подписей бланка 1-ПК</option>
         </select></label>
         <label class="checkbox"><input type="checkbox" v-model="filter.problemsOnly"> только с нарушениями</label>
@@ -148,7 +153,7 @@ export const QualityTab = {
         <table class="runs">
           <thead><tr><th>Правило</th><th>Тип</th><th>Результат</th><th>Проверено</th><th>Нарушений</th><th>Значение</th><th>В карантине</th><th class="wide-only">Проверено в</th><th></th></tr></thead>
           <tbody>
-            <tr v-for="r in shown" :key="r.code" class="clickable" :class="{ disabled: !r.is_enabled, selected: selected && selected.code === r.code }" @click="open(r)">
+            <tr v-for="r in page" :key="r.code" class="clickable" :class="{ disabled: !r.is_enabled, selected: selected && selected.code === r.code }" @click="open(r)">
               <td><div>{{ ruleTitle(r.name, r.form_years) }}</div><div class="hint">{{ r.code }}</div>
                 <div class="hint text-warning" v-if="r.suspicion_text">⚠ {{ r.suspicion_text }}</div></td>
               <td>{{ CHECK_TYPES[r.check_type] }}</td>
@@ -161,6 +166,11 @@ export const QualityTab = {
             <tr v-if="!shown.length"><td colspan="9" class="muted empty">Правил нет</td></tr>
           </tbody>
         </table>
+      </div>
+      <div class="buttons" v-if="shown.length > PAGE">
+        <button :disabled="!from" @click="from -= PAGE; toTop()">← Назад</button>
+        <button :disabled="from + PAGE >= shown.length" @click="from += PAGE; toTop()">Вперёд →</button>
+        <span class="muted">{{ from + 1 }}–{{ Math.min(from + PAGE, shown.length) }} из {{ shown.length }}</span>
       </div>
       <Drawer v-if="selected" :title="ruleTitle(selected.name, selected.form_years)" @close="selected = null">
         <p>{{ selected.description }}</p>
@@ -208,7 +218,6 @@ export const QuarantineTab = {
     const groupForm = reactive({ comment: '' });
     const error = ref('');
     const notice = ref('');
-    const PAGE = 100;
 
     async function load() {
       error.value = '';
@@ -336,7 +345,7 @@ export const QuarantineTab = {
     onMounted(load);
     return { data, groups, filter, selected, group, checked, form, groupForm, error, notice, load, open, decide, toggleCheck,
              toggleAll, bulk, isOpen, following, keyText, openGroup, showGroup, causeText, applyGroup, excludeIndex, shareText, applyFilter, filterForm,
-             Q_STATUS, CHECK_TYPES, formatDateTime, num, ruleTitle, snapshotLines, PAGE };
+             Q_STATUS, CHECK_TYPES, formatDateTime, num, ruleTitle, snapshotLines, PAGE, toTop };
   },
   template: `
     <section>
@@ -431,8 +440,8 @@ export const QuarantineTab = {
         </table>
       </div>
       <div class="buttons">
-        <button :disabled="filter.offset === 0" @click="filter.offset = Math.max(0, filter.offset - PAGE); load()">← Назад</button>
-        <button :disabled="!data.has_more" @click="filter.offset += PAGE; load()">Вперёд →</button>
+        <button :disabled="filter.offset === 0" @click="filter.offset = Math.max(0, filter.offset - PAGE); load(); toTop()">← Назад</button>
+        <button :disabled="!data.has_more" @click="filter.offset += PAGE; load(); toTop()">Вперёд →</button>
       </div>
 
       <Drawer v-if="selected" :title="'Случай №' + selected.id" @close="selected = null">
@@ -537,12 +546,12 @@ export const FormVersionsTab = {
       <p class="hint">Версия создаётся сама при изменении бланка.</p>
       <p v-if="error" class="error">{{ error }}</p>
       <div class="table-wrap">
-        <table><thead><tr><th>Годы</th><th>Версия</th><th>Разделов</th><th>Строк</th><th>Граф</th><th>Контрольных соотношений</th><th>Сводов</th><th>Утверждена</th></tr></thead>
+        <table><thead><tr><th>Годы</th><th>Разделов</th><th>Строк</th><th>Граф</th><th>Контрольных соотношений</th><th>Сводов</th><th>Утверждена</th></tr></thead>
           <tbody><tr v-for="v in versions" :key="v.id" class="clickable" :class="{ selected: version && version.id === v.id }" @click="openVersion(v)">
-            <td class="nowrap"><b>{{ v.valid_from_year === v.valid_to_year ? v.valid_from_year : v.valid_from_year + '–' + v.valid_to_year }}</b></td><td :title="'Отпечаток состава бланка ' + v.signature">№{{ v.id }}</td>
+            <td class="nowrap" :title="'Отпечаток состава бланка ' + v.signature"><b>{{ v.valid_from_year === v.valid_to_year ? v.valid_from_year : v.valid_from_year + '–' + v.valid_to_year }}</b></td>
             <td>{{ v.sections }}</td><td>{{ v.rows }}</td><td>{{ v.columns }}</td><td>{{ v.control_ratios }}</td><td>{{ v.submissions }}</td>
             <td class="hint">{{ approved(v.approved_by) }}</td>
-          </tr><tr v-if="!versions.length"><td colspan="8" class="muted empty">Своды 1-ПК ещё не загружены</td></tr></tbody>
+          </tr><tr v-if="!versions.length"><td colspan="7" class="muted empty">Своды 1-ПК ещё не загружены</td></tr></tbody>
         </table>
       </div>
       <div v-if="version" class="data-layout">

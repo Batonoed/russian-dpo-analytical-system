@@ -14,6 +14,7 @@ import pandas as pd
 from psycopg.types.json import Jsonb
 
 from dpo_monitor.db.pool import connection
+from dpo_monitor.forecast import versus
 from dpo_monitor.forecast.evaluation import (backtest_origins, interval, metrics, relative_error_quantiles, run_backtest,
                                              weekly_metrics)
 from dpo_monitor.forecast.features import calendar_frame, daily_key_rate
@@ -190,9 +191,9 @@ def _calculate(run_id: int, cfg, say) -> dict:
 
     wape = {m: round(float(total.loc[m, "wape"]), 4) for m in total.index if np.isfinite(total.loc[m, "wape"])}
     week_total = weekly[weekly["territory"] == "ALL"].set_index("model")
-    say(f"Прогноз рассчитан, выбрана модель {selected_model} (против базовой {total.loc[selected_model, 'skill']:+.1%}). "
+    say(f"Прогноз рассчитан, выбрана модель {selected_model} ({versus(total.loc[selected_model, 'skill'])}). "
         f"WAPE по всем рядам " + ", ".join(f"{m} {v:.3f}" for m, v in wape.items()) +
         f". WAPE недельных сумм {week_total.loc[selected_model, 'wape']:.3f} "
-        f"({week_total.loc[selected_model, 'skill']:+.1%} против базовой)")
+        f"({versus(week_total.loc[selected_model, 'skill'])})")
     return {"status": "success", "series_count": len(series), "last_actual_day": str(last_actual.date()),
             "selected_model": selected_model, "wape": wape}

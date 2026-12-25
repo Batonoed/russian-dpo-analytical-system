@@ -6,7 +6,7 @@ import { lang } from '/static/lang.js';
 export function themeColors(el = document.documentElement) {
   const css = getComputedStyle(el);
   const v = (name) => css.getPropertyValue(name).trim();
-  return { text: v('--text'), surface: v('--surface'), muted: v('--muted'), border: v('--border'), accent: v('--accent'), danger: v('--danger'), ok: v('--ok'), warn: v('--warn'), training: v('--training'), second: v('--second') || '#9fb3c8' };
+  return { text: v('--text'), surface: v('--surface'), muted: v('--muted'), border: v('--border'), accent: v('--accent'), danger: v('--danger'), ok: v('--ok'), more: v('--more'), warn: v('--warn'), training: v('--training'), second: v('--second') || '#9fb3c8' };
 }
 
 // График создаётся при первой отрисовке и уничтожается вместе с компонентом
@@ -25,7 +25,10 @@ export function useChart(elRef) {
       chart = window.echarts.init(el);
       observer.observe(el);
       for (const [name, handler] of Object.entries(events)) chart.on(name, handler);
-    } else if (chart.getWidth() !== el.clientWidth || chart.getHeight() !== el.clientHeight) chart.resize();
+    } else {
+      chart.dispatchAction({ type: 'hideTip' });  // подсказка прежнего рисунка
+      if (chart.getWidth() !== el.clientWidth || chart.getHeight() !== el.clientHeight) chart.resize();
+    }
     chart.setOption(option, true);
     return chart;
   };
@@ -64,6 +67,14 @@ export function change(v) {
   if (v === null || v === undefined) return '–';
   const n = Number(v) * 100;
   return `${n > 0 ? '+' : n < 0 ? '−' : ''}${decimal(Math.abs(n).toFixed(1))} %`;
+}
+
+// Выигрыш модели словами: у ошибки знак читается наоборот
+export function gain(v, than = '') {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return '–';
+  const n = Math.abs(Number(v) * 100);
+  if (n < 0.05) return 'как у базовой';
+  return `${v > 0 ? 'точнее' : 'хуже'}${than} на ${decimal(n.toFixed(1))} %`;
 }
 
 export function formatDate(value) {

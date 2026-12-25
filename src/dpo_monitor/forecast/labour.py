@@ -13,6 +13,7 @@ import pandas as pd
 from psycopg.types.json import Jsonb
 
 from dpo_monitor.db.pool import connection
+from dpo_monitor.forecast import versus
 from dpo_monitor.forecast.evaluation import metrics, residual_quantiles
 # Общая блокировка, оба контура пишут в одни витрины
 from dpo_monitor.forecast.service import ForecastAlreadyRunning, _lock
@@ -260,6 +261,6 @@ def _calculate(run_id: int, target: dict, cfg, say) -> dict:
     wape = {m: round(float(total.loc[m, "wape"]), 4) for m in total.index if np.isfinite(total.loc[m, "wape"])}
     skill = total.loc[selected_model, "skill"]
     say(f"{target['name']} – выбрана модель {selected_model}, WAPE {wape[selected_model]:.3f} "
-        f"(против наивной {skill:+.1%}), все модели " + ", ".join(f"{m} {v:.3f}" for m, v in wape.items()))
+        f"({versus(skill, 'наивной')}), все модели " + ", ".join(f"{m} {v:.3f}" for m, v in wape.items()))
     return {"status": "success", "series_count": len(series), "last_actual_day": str(last_actual.date()),
             "selected_model": selected_model, "wape": wape}

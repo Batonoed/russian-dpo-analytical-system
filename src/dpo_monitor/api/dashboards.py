@@ -53,6 +53,15 @@ def _territory_where(territory: dict) -> tuple[str, tuple]:
     return "territory_code = %s", (territory["code"],)
 
 
+def _add_places(rows: list[dict], key: str) -> None:
+    """Место по показателю, первое у самого высокого значения. Территории без вакансий в счёт не идут."""
+    counted = [r for r in rows if r["vacancies_28d"] and r[key] is not None]
+    for r in rows:
+        r[f"{key}_rank"], r[f"{key}_of"] = None, len(counted)
+    for r in counted:
+        r[f"{key}_rank"] = 1 + sum(other[key] > r[key] for other in counted)
+
+
 def _rating(conn, last_day, section: int | None) -> tuple[list[dict], list[dict]]:
     """Субъекты и округа, ДПО-вакансии за 28 дней и обеспеченность обучением."""
     rows = conn.execute(
@@ -62,13 +71,15 @@ def _rating(conn, last_day, section: int | None) -> tuple[list[dict], list[dict]
                            from mart.vacancy_daily where day between %(last)s::date - 55 and %(last)s::date - 28 group by 1)
            select t.code, t.name, t.kind, t.federal_district_code, t.federal_district_name,
                   coalesce(c.dpo, 0)::int as dpo_28d, coalesce(c.vac, 0)::int as vacancies_28d, coalesce(p.dpo, 0)::int as dpo_prev_28d,
-                  i.mismatch_index::float8 as mismatch_index, i.rank_desc, i.dpo_vacancies_total, i.trained_total::float8 as trained_total,
+                  i.mismatch_index::float8 as mismatch_index, i.dpo_vacancies_total, i.trained_total::float8 as trained_total,
                   o.okved_section as top_deficit_section, o.name as top_deficit_name,
                   g.log2_ratio::float8 as coverage_log2, g.trained_per_vacancy::float8 as trained_per_vacancy,
-                  g.dpo_vacancies as coverage_vacancies, g.rank_in_section, (g.territory_code is not null and g.trained = 0) as coverage_zero,
+                  g.dpo_vacancies as coverage_vacancies, g.rank_in_section, g.regions_in_section,
+                  (g.territory_code is not null and g.trained = 0) as coverage_zero,
                   j.log2_ratio::float8 as adj_log2, j.std_error::float8 as adj_error, (j.territory_code is not null and j.trained_avg = 0) as adj_zero,
                   j.log2_low::float8 as adj_low, j.log2_high::float8 as adj_high,
-                  j.p_value < 0.05 as adj_significant, j.check_log2::float8 as adj_check
+                  j.p_value < 0.05 as adj_significant, j.check_log2::float8 as adj_check,
+                  j.rank_in_section as adj_rank, j.regions_in_section as adj_regions
              from mart.dim_territory t
              left join cur c on c.territory_code = t.code
              left join prev p on p.territory_code = t.code
@@ -90,6 +101,9 @@ def _rating(conn, last_day, section: int | None) -> tuple[list[dict], list[dict]
     for r in rows:
         r["share_of_ru"] = r["dpo_28d"] / total if total else None
         r["dpo_share"] = r["dpo_28d"] / r["vacancies_28d"] if r["vacancies_28d"] else None
+    for group in (regions, list(districts.values())):
+        for key in ("dpo_28d", "dpo_share", "trained_total"):
+            _add_places(group, key)
     return regions, list(districts.values())
 
 
@@ -191,9 +205,6 @@ def compare(codes: list[str] = Query(default=[], max_length=COMPARE_MAX), sectio
         chosen = list(dict.fromkeys(c for c in codes if c in by_code))
         if not chosen:
             chosen = [r["code"] for r in sorted(regions, key=lambda r: -r["dpo_28d"])[:3]]
-        ranks = {r["territory_code"]: r for r in conn.execute(
-            """select territory_code, rank_in_section as adj_rank, regions_in_section as adj_regions
-                 from mart.training_coverage_adj where okved_row_no = %s""", (section,)).fetchall()}
         labour = {r["territory_code"]: r for r in conn.execute(
             """select territory_code, period, value::float8 as value from mart.labour_monthly
                 where indicator_code = 'unemployment_rate_3m' and kind = 'region'
@@ -233,7 +244,7 @@ def compare(codes: list[str] = Query(default=[], max_length=COMPARE_MAX), sectio
     def unemployment(code: str) -> float | None:
         return labour[code]["value"] if code in labour else None
 
-    items = [{**by_code[code], **ranks.get(code, {}), "unemployment": unemployment(code), "dpo_period": totals.get(code) or 0,
+    items = [{**by_code[code], "unemployment": unemployment(code), "dpo_period": totals.get(code) or 0,
               "weekly": [shares[code].get(w) for w in range(weeks)],
               "requirements": {r["code"]: structure[code].get(r["code"], 0.0) for r in requirements} if totals.get(code) else None,
               "professions": [{"profession": p["profession"], "vacancies": p["vacancies"], "share": p["vacancies"] / totals[code]}
@@ -324,9 +335,8 @@ def subject(territory: str = "RU", weeks: int = Query(26, ge=8, le=104), section
                  from mart.alignment_okved a join mart.dim_okved o on o.row_no = a.okved_row_no
                 where a.territory_code = %s order by a.okved_row_no""", (territory,)).fetchall()
         index = conn.execute(
-            """select i.mismatch_index::float8 as mismatch_index, i.rank_desc, i.dpo_vacancies_total, i.trained_total::float8 as trained_total,
-                      i.training_year, i.demand_from, i.demand_to, o.okved_section as top_deficit_section, o.name as top_deficit_name,
-                      (select count(*) from mart.alignment_index where rank_desc is not null) as ranked_total
+            """select i.mismatch_index::float8 as mismatch_index, i.dpo_vacancies_total, i.trained_total::float8 as trained_total,
+                      i.training_year, i.demand_from, i.demand_to, o.okved_section as top_deficit_section, o.name as top_deficit_name
                  from mart.alignment_index i left join mart.dim_okved o on o.row_no = i.top_deficit_okved
                 where i.territory_code = %s""", (territory,)).fetchone()
         coverage = conn.execute(
@@ -375,13 +385,12 @@ def subject(territory: str = "RU", weeks: int = Query(26, ge=8, le=104), section
     own = next((r for r in peers if r["code"] == current["code"]), None)
     if own is None:  # РФ – сумма субъектов
         own = {"dpo_28d": sum(r["dpo_28d"] for r in regions), "dpo_prev_28d": sum(r["dpo_prev_28d"] for r in regions)}
-    rank = 1 + sum(1 for r in peers if r["dpo_28d"] > own["dpo_28d"]) if peers else None
     kpi = {"week_start": cur["week_start"], "week_end": cur["week_end"],
            "vacancies_week": cur["vacancies"], "vacancies_prev_week": prev["vacancies"],
            "vacancies_week_change": (cur["vacancies"] - prev["vacancies"]) / prev["vacancies"] if prev["vacancies"] else None,
            "dpo_28d": own["dpo_28d"], "dpo_prev_28d": own["dpo_prev_28d"],
            "dpo_28d_change": (own["dpo_28d"] - own["dpo_prev_28d"]) / own["dpo_prev_28d"] if own["dpo_prev_28d"] else None,
-           "dpo_28d_rank": rank, "dpo_28d_peers": len(peers) or None,
+           "dpo_28d_rank": own.get("dpo_28d_rank"), "dpo_28d_peers": own.get("dpo_28d_of"),
            "dpo_week": cur["dpo_vacancies"], "dpo_prev_week": prev["dpo_vacancies"], "dpo_week_reposts": cur["dpo_reposts"],
            "dpo_week_change": (cur["dpo_vacancies"] - prev["dpo_vacancies"]) / prev["dpo_vacancies"] if prev["dpo_vacancies"] else None,
            "dpo_share_week": cur["dpo_share"], "dpo_share_prev_week": prev["dpo_share"],

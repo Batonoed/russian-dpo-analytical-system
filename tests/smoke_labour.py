@@ -92,6 +92,12 @@ check("интервал упорядочен и неотрицателен",
 check("проверка на истории: прогноз только после точки отсчёта",
       latest["backtest"] and all(b["day"] > b["origin_day"] for b in latest["backtest"]))
 
+shown = ana.get("/api/forecast/latest", params={"target": "unemployed_3m"}).json()
+first_origin = min(b["origin_day"] for b in shown["backtest"])
+check("на графике три года истории и два года до первой точки проверки",
+      len(shown["actual"]) >= 36 and sum(a["day"] <= first_origin for a in shown["actual"]) >= 24,
+      f"месяцев {len(shown['actual'])}, первая точка {first_origin}, история с {shown['actual'][0]['day']}")
+
 vac = ana.get("/api/forecast/latest").json()
 week = [m for m in vac["metrics"] if m["horizon_bucket"] == "week"]
 check("метрики недельных сумм рассчитаны", len(week) >= 3 and all(m["wape"] is not None for m in week), str(week))

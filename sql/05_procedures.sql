@@ -197,8 +197,8 @@ begin
          group by a.territory_code;
 
         -- В рейтинге только субъекты с достаточным спросом, иначе доли неустойчивы
-        update mart.alignment_index i set rank_desc = r.rn
-          from (select territory_code, rank() over (order by mismatch_index desc) as rn
+        update mart.alignment_index i set rank_in_regions = r.rn
+          from (select territory_code, rank() over (order by mismatch_index) as rn
                   from mart.alignment_index i2
                   join core.territories t on t.code = i2.territory_code
                  where t.kind = 'region' and mismatch_index is not null and dpo_vacancies_total >= 100) r
@@ -242,7 +242,7 @@ begin
 
         update mart.training_coverage c set rank_in_section = r.rn
           from (select territory_code, okved_row_no,
-                       rank() over (partition by okved_row_no order by trained_per_vacancy) as rn
+                       rank() over (partition by okved_row_no order by trained_per_vacancy desc) as rn
                   from mart.training_coverage where kind = 'region') r
          where r.territory_code = c.territory_code and r.okved_row_no = c.okved_row_no;
     end if;
@@ -324,7 +324,7 @@ begin
                round(ratio_error::numeric, 4), round(share_error::numeric, 4), round(base_error::numeric, 4), round(se::numeric, 4),
                round(df::numeric, 1), round((y - half)::numeric, 4), round((y + half)::numeric, 4),
                p_value::numeric, case when p_value is not null then least(1, min(step) over (partition by okved_row_no order by p_value desc))::numeric end,
-               regions, rank() over (partition by okved_row_no order by t / demand)
+               regions, rank() over (partition by okved_row_no order by t / demand desc)
           from ranked;
 
         -- Проверка: доля вакансий с требованием ДПО за год, вместе с вакансиями, восстановленными из среза

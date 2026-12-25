@@ -15,6 +15,7 @@
   --ok: #66bb6a;
   --warn: #d9a441;
   --training: #b07ad1;
+  --more: #67a9cf;
   /* Субъекты на вкладке «Сравнение», порядок различим при дальтонизме */
   --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05;
 }
@@ -31,6 +32,7 @@
   --ok: #2e7d32;
   --warn: #9a6412;
   --training: #8e44ad;
+  --more: #2166ac;
   --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #f2a600;
 }
 
@@ -194,7 +196,8 @@ tr.clickable:hover td, tr.selected td { background: var(--bg); }
 .filters select { max-width: 460px; }
 section > p.hint { margin-bottom: 8px; }
 .kpi { display: grid; font-size: 12px; color: var(--muted); padding: 4px 12px; border-left: 1px solid var(--border); }
-.kpi span { font-size: 18px; color: var(--text); font-weight: 600; }
+.kpi span { font-size: 18px; font-weight: 600; }
+.kpi span:not([class*=text-]) { color: var(--text); }
 
 .props { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 8px 0 12px; }
 .props dt { color: var(--muted); }
@@ -246,6 +249,7 @@ ol.steps li { margin: 6px 0; }
 .section-head.wrap h2 { margin: 0; }
 .filters.compact { margin-bottom: 0; }
 .text-ok { color: var(--ok); }
+.text-more { color: var(--more); }
 .text-warn { color: var(--warn); }
 th.num, td.num { text-align: right; white-space: nowrap; }
 h4 { font-size: 14px; margin: 12px 0 4px; }
@@ -307,6 +311,7 @@ section:has(> .page-bar) > p.notice, section:has(> .page-bar) > p.error { top: c
 .delta { font-weight: 600; white-space: nowrap; }
 .delta.up { color: var(--ok); }
 .delta.down { color: var(--danger); }
+.delta.words { white-space: normal; }
 
 .dash-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .dash-grid > .card { min-width: 0; }
@@ -353,6 +358,7 @@ table.compact th.num { white-space: normal; vertical-align: bottom; }
 .segmented { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
 .segmented button { border: none; border-radius: 0; padding: 4px 12px; }
 .segmented button.active { background: var(--accent-fill); color: var(--accent-text); }
+.with-help { display: inline-flex; align-items: center; gap: 8px; }
 
 /* Уведомления операционного дашборда */
 .notices-ok { border-left: 4px solid var(--ok); }
@@ -505,16 +511,15 @@ section > p.notice, section > p.error { position: sticky; z-index: 45; top: calc
 
 /* Подсказка «?»: пояснение открывается при наведении или фокусе и не занимает место на экране */
 /* Строчный элемент, иначе знак отрывается от слова и уходит на новую строку */
-.help { position: relative; display: inline; padding: 0 .44em; line-height: 1; white-space: nowrap;
+.help { display: inline; padding: 0 .44em; line-height: 1; white-space: nowrap;
         margin-left: 6px; border-radius: 50%; border: 1px solid var(--border); color: var(--muted); font-size: 12px;
         font-weight: 600; cursor: help; vertical-align: middle; user-select: none; }
 .help:hover, .help:focus { color: var(--accent); border-color: var(--accent); outline: none; }
-.help-tip { display: none; position: absolute; z-index: 30; top: calc(100% + 6px); left: -8px; width: max-content;
-            max-width: 420px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface);
+.help-tip { display: none; position: fixed; z-index: 120; width: max-content;
+            max-width: min(420px, calc(100vw - 16px)); padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface);
             color: var(--text); font-size: 13px; font-weight: 400; line-height: 1.45; text-align: left; white-space: normal;
             box-shadow: 0 4px 14px rgba(0, 0, 0, .12); }
 .help:hover .help-tip, .help:focus .help-tip { display: block; }
-.help.to-left .help-tip { left: auto; right: -8px; }
 .help-tip { white-space: pre-line; }
 .kpi-title .help { font-size: 11px; }
 .kpi-title .help-tip { max-width: min(320px, 80vw); }
@@ -546,10 +551,21 @@ details.more > :not(summary) { margin-top: 6px; }
   .content:has(.region-map-tab), .region-map-tab, .region-map-tab .map-layout > .card { display: flex; flex-direction: column; min-height: 0; }
   .region-map-tab, .region-map-tab .map-layout { flex: 1; min-height: 0; }
   .region-map-tab .map-layout { align-items: stretch; }
-  .region-map-tab .chart.map { flex: 1; height: auto; min-height: 0; }
+  .region-map-tab .chart.map, .region-map-tab .map-top { flex: 1; height: auto; min-height: 0; }
   .region-map-tab .map-side { overflow-y: auto; }
   .region-map-tab .map-side > .hint:last-child { margin-top: auto; padding-top: 12px; }
 }
+/* Топ субъектов на месте карты: до трёх столбцов, места идут сверху вниз */
+.map-top { overflow-y: auto; }
+.map-top ol { margin: 0; padding: 0; list-style: none; columns: 3 250px; column-gap: 24px; }
+.map-top li { break-inside: avoid; }
+.map-top button { display: grid; grid-template-columns: 26px 10px minmax(0, 1fr) auto; align-items: center; gap: 8px; width: 100%; padding: 3px 8px;
+  border: none; border-radius: 4px; background: none; text-align: left; font-size: 13.5px; line-height: 1.3; }
+.map-top button:hover { background: var(--bg); }
+.map-top button.active { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.map-top button > span:first-child { color: var(--muted); text-align: right; }
+.map-top button > span + i { width: 10px; height: 10px; border-radius: 2px; }
+.map-top button > i + span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .map-side dl { margin: 12px 0; }
 .map-side dt { color: var(--muted); font-size: 13px; }
 .map-side dd { margin: 2px 0 12px; }

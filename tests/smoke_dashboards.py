@@ -127,7 +127,13 @@ if ru["ready"]:
     check("для РФ обеспеченность не рассчитывается", ru["coverage"] == [])
     check("выбран раздел с наибольшим спросом", not ru["sections"] or ru["section"] == ru["sections"][0]["okved_row_no"], str(ru["section"]))
     rated = [r for r in ru["regions"] if r["coverage_log2"] is not None or r["coverage_zero"]]
-    check("у оценённых субъектов есть место в разделе", all(r["rank_in_section"] for r in rated))
+    check("у оценённых субъектов есть место в разделе", all(r["rank_in_section"] and r["regions_in_section"] == len(rated) for r in rated))
+    for name, key, rank in (("обеспеченность", "trained_per_vacancy", "rank_in_section"), ("обеспеченность с поправкой", "adj_log2", "adj_rank"),
+                            ("доля ДПО", "dpo_share", "dpo_share_rank"), ("ДПО за 28 дней", "dpo_28d", "dpo_28d_rank"),
+                            ("обучено за год", "trained_total", "trained_total_rank")):
+        placed = [r for r in ru["regions"] if r[rank] and r[key] is not None]
+        check(f"первое место у самого высокого значения: {name}", not placed or max(placed, key=lambda r: r[key])[key]
+              == min(placed, key=lambda r: r[rank])[key], str(len(placed)))
     logs = [r["coverage_log2"] for r in rated if r["coverage_log2"] is not None]
     check("база — типичный субъект: оценки по обе стороны от ×1", len(logs) < 2 or min(logs) <= 0 <= max(logs), str(logs[:5]))
     if rated:

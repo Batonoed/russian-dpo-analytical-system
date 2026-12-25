@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from datetime import timedelta
+from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
@@ -69,8 +69,7 @@ def forecast_runs(limit: int = Query(20, ge=1, le=100), target: str | None = Non
                  order by r.id desc limit %s""", (target, target, limit)).fetchall()
 
 
-def _actual_vacancies(conn, territory: str, run: dict, history_days: int) -> list[dict]:
-    since = run["last_actual_day"] - timedelta(days=history_days - 1)
+def _actual_vacancies(conn, territory: str, run: dict, since: date) -> list[dict]:
     if territory == "RU":
         where, args = "", ()
     elif territory.startswith("FD-"):
@@ -87,7 +86,7 @@ def _actual_vacancies(conn, territory: str, run: dict, history_days: int) -> lis
 
 
 @router.get("/latest")
-def latest(target: str = VACANCIES, territory: str = "RU", history_days: int = Query(84, ge=14, le=1500),
+def latest(target: str = VACANCIES, territory: str = "RU", history_days: int | None = Query(None, ge=14, le=4000),
            user: CurrentUser = Depends(readers)) -> dict:
     with connection(user.role) as conn:
         targets = _targets(conn)
@@ -120,14 +119,22 @@ def latest(target: str = VACANCIES, territory: str = "RU", history_days: int = Q
         if territory not in {t["code"] for t in territories}:
             territory = "RU" if any(t["code"] == "RU" for t in territories) else territories[0]["code"]
 
+        backtest = conn.execute(
+            """select model_code, origin_day, day, actual, yhat from mart.forecast_backtest
+                where forecast_run_id = %s and territory_code = %s order by model_code, origin_day, day""",
+            (run["id"], territory)).fetchall()
+        # История для графика (3 года или 12 недель) и запас перед первой точкой проверки (2 года или 6 недель)
+        history, before = (1100, 740) if run["frequency"] == "month" else (83, 42)
+        first_origin = min((b["origin_day"] for b in backtest), default=run["last_actual_day"])
+        since = min(run["last_actual_day"] - timedelta(days=history_days or history), first_origin - timedelta(days=before))
         state = conn.execute("select collection_start_day from mart.data_status").fetchone()
         if run["frequency"] == "month":
             actual = conn.execute(
                 """select period as day, value::float8 as value from mart.labour_monthly
                     where indicator_code = %s and territory_code = %s and period >= %s order by period""",
-                (target, territory, run["last_actual_day"] - timedelta(days=history_days))).fetchall()
+                (target, territory, since)).fetchall()
         else:
-            actual = _actual_vacancies(conn, territory, run, history_days)
+            actual = _actual_vacancies(conn, territory, run, since)
 
         values = conn.execute(
             """select model_code, day, horizon, yhat, yhat_lower, yhat_upper, is_selected from mart.forecast_values
@@ -137,10 +144,6 @@ def latest(target: str = VACANCIES, territory: str = "RU", history_days: int = Q
             """select model_code, territory_code, horizon_bucket, n, mae, rmse, wape, mase, bias, skill_vs_baseline
                  from mart.forecast_metrics where forecast_run_id = %s and territory_code in (%s, 'ALL')
                 order by territory_code, model_code, horizon_bucket""", (run["id"], territory)).fetchall()
-        backtest = conn.execute(
-            """select model_code, origin_day, day, actual, yhat from mart.forecast_backtest
-                where forecast_run_id = %s and territory_code = %s order by model_code, origin_day, day""",
-            (run["id"], territory)).fetchall()
         # Фактическое покрытие интервала: доля дней последних 90, попавших в интервал прогноза, сделанного до них
         interval_check = None
         if run["frequency"] == "day":

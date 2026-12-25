@@ -2,13 +2,13 @@
 import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from '/static/vendor/vue.esm-browser.prod.js';
 import { api, cronText, formatDateTime, formatMark, latest } from '/static/api.js';
 import { withZone } from '/static/time.js';
-import { themeColors, useChart, axisStyle, axisDay, num, percent, place, plural, change, formatDate, monthYear, shortDate, bytes, hours } from '/static/charts.js';
+import { themeColors, useChart, axisStyle, axisDay, num, percent, place, plural, change, gain, formatDate, monthYear, shortDate, bytes, hours } from '/static/charts.js';
 import { initial, writeRoute } from '/static/route.js';
 import { StatusBadge, formatDuration } from '/static/etl.js';
 import { PkUploadDialog } from '/static/pk_upload.js';
 import { Help, usePageParts } from '/static/ui.js';
 import { onThemeChange } from '/static/theme.js';
-import { neighbours, coverageText, coverageShort, coverageClass, adjShort, adjClass, adjTitle } from '/static/region_map.js';
+import { ADJ_HELP, neighbours, placeIn, side, coverageText, coverageShort, coverageClass, adjShort, adjClass, adjTitle } from '/static/region_map.js';
 
 const FORECAST_COLOR = '#d97706';
 // Сокращения видов требований для оси графика
@@ -161,7 +161,7 @@ export const SubjectDashboardTab = {
 
       // «Гантель»: две точки раздела соединены, длина линии – разрыв долей
       const rows = structureRows(d.alignment);
-      const pp = (v) => `${v > 0 ? '+' : v < 0 ? '−' : ''}${num(Math.abs(v), 1)}`;
+      const pp = (v) => { const n = Number(v.toFixed(1)); return `${n > 0 ? '+' : n < 0 ? '−' : ''}${num(Math.abs(n), 1)}`; };
       const short = window.innerWidth < 700;
       const dot = (key, name, color) => ({ name, type: 'scatter', symbolSize: 13, z: 3, cursor: 'default',
         itemStyle: { color, borderColor: c.surface, borderWidth: 2 }, data: rows.map((r, i) => [r[key], i]) });
@@ -175,7 +175,7 @@ export const SubjectDashboardTab = {
             return `<b>${r.section ? r.section + '. ' : ''}${r.name}</b><br>Спрос ${num(r.demand, 1)} % (${num(r.dpo_vacancies)} ДПО-вакансий)<br>`
               + `Обучение ${num(r.training, 1)} % (${num(r.trained)} чел.)<br>Разрыв ${pp(r.demand - r.training)} п.п.`;
           } },
-        xAxis: { type: 'value', min: 0, ...ax, axisLabel: { color: c.muted, formatter: (v) => `${v} %` } },
+        xAxis: { type: 'value', min: 0, ...ax, axisLabel: { color: c.muted, formatter: (v) => `${num(v, 1)} %` } },
         yAxis: [
           { type: 'category', inverse: true, ...ax, splitLine: { show: false }, axisTick: { show: false }, axisLine: { show: false },
             axisLabel: { color: c.text, fontSize: 13, interval: 0 }, data: rows.map((r) => short && r.section ? r.section : r.label) },
@@ -203,14 +203,14 @@ export const SubjectDashboardTab = {
       const floor = Math.min(-3, ...cov.filter(r => r.log2_ratio !== null).map(r => Math.floor(r.log2_ratio) - 1));
       const coverageChart = drawCoverage({
         animation: false,
-        grid: { left: 24, right: 24, top: 8, bottom: 8, containLabel: true },
+        grid: { left: 24, right: 48, top: 8, bottom: 8, containLabel: true },  // справа место подписи полосы до края шкалы
         tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' },
           formatter: (items) => {
             const r = cov[items[0].dataIndex];
             return `<b>${r.okved_section}. ${r.name}</b><br>${coverageText(r.log2_ratio, r.trained === 0)}<br>`
               + `Обученных на ДПО-вакансию ${num(r.trained_per_vacancy, 1)}, у типичного субъекта ${num(r.base_per_vacancy, 1)}<br>`
               + `${num(r.trained)} обученных, ${num(r.dpo_vacancies)} ДПО-вакансий`
-              + (r.rank_in_section ? `<br>${place(r.rank_in_section, r.regions_in_section)} (1 – наименьшая обеспеченность)` : '')
+              + (r.rank_in_section ? `<br>${place(r.rank_in_section, r.regions_in_section)}` : '')
               + (r.adj_log2 !== null ? `<br>С поправкой на охват портала ${adjShort(r)}, ${place(r.adj_rank, r.adj_regions)}` : '');
           } },
         xAxis: { type: 'value', min: floor, max: (v) => Math.max(3, Math.ceil(v.max)), interval: 1, ...ax,
@@ -219,7 +219,7 @@ export const SubjectDashboardTab = {
           data: cov.map(r => SECTION_SHORT[r.okved_section] || r.okved_section) },
         series: [{ name: 'Обеспеченность', type: 'bar', barMaxWidth: 22,
           data: cov.map(r => ({ value: r.log2_ratio === null ? floor : +r.log2_ratio.toFixed(3),
-            itemStyle: { color: r.log2_ratio === null || r.log2_ratio < -0.263 ? c.danger : r.log2_ratio > 0.263 ? c.ok : c.muted },
+            itemStyle: { color: r.log2_ratio === null ? c.danger : [c.danger, c.muted, c.more][side(r.log2_ratio) + 1] },
             label: { show: true, position: r.log2_ratio !== null && r.log2_ratio >= 0 ? 'right' : 'left', color: c.text,
                      formatter: () => r.trained === 0 ? 'нет обученных' : `×${num(2 ** r.log2_ratio, r.log2_ratio < -3.3 ? 2 : 1)}` } })) }],
       });
@@ -234,7 +234,7 @@ export const SubjectDashboardTab = {
         'Обучение учтено там, где находится учебная организация. Низкое значение говорит о малом объёме местного обучения. Нехватку обученных работников оно не доказывает, они могли учиться в другом регионе.'];
       if (r) {
         lines.push(`Раздел ${r.okved_section}. ${sentence(r.name)}`);
-        lines.push(`Обучения ${coverageText(r.log2_ratio, r.trained === 0)}` + (r.rank_in_section ? `, ${place(r.rank_in_section, r.regions_in_section)} (1 – наименьшая обеспеченность).` : '.'));
+        lines.push(`Обучения ${coverageText(r.log2_ratio, r.trained === 0)}` + (r.rank_in_section ? `, ${place(r.rank_in_section, r.regions_in_section)}.` : '.'));
         if (r.adj_log2 !== null) lines.push(`С поправкой на охват портала ${adjShort(r)}, ${place(r.adj_rank, r.adj_regions)}. ${sentence(adjTitle(r))}.`);
       }
       return lines.join('\n\n');
@@ -292,7 +292,7 @@ export const SubjectDashboardTab = {
         });
     });
     // Обеспеченность сортируется по возрастанию, сначала дефицит обучения
-    function sortBy(key) { if (sort.key === key) sort.desc = !sort.desc; else { sort.key = key; sort.desc = !['name', 'coverage_sort', 'adj_sort'].includes(key); } }
+    function sortBy(key) { if (sort.key === key) sort.desc = !sort.desc; else { sort.key = key; sort.desc = key !== 'name'; } }
     const arrow = (key) => sort.key === key ? (sort.desc ? ' ↓' : ' ↑') : '';
     const deltaClass = (v) => v === null || v === undefined ? '' : v > 0 ? 'up' : v < 0 ? 'down' : '';
 
@@ -312,9 +312,9 @@ export const SubjectDashboardTab = {
     onThemeChange(draw);
     return { territory, weeks, section, data, error, busy, load, select, restoredTo, stale, place, plural, neighbours, sectionLetter, find, PARTS, part, goTo, monthYear, ratingLevel, rating, sortBy, arrow, sort, deltaClass,
              reportUrl, print, premiumRows,
-             coverageText, coverageShort, coverageClass, adjShort, adjClass, adjTitle, mainCoverage, sectionName,
+             ADJ_HELP, placeIn, coverageText, coverageShort, coverageClass, adjShort, adjClass, adjTitle, mainCoverage, sectionName,
              breakdownDays, setBreakdownDays, profFeature, professions, mainRequirement, topProfession, REQUIREMENT_ABBR, okvedHelp, coverageHelp, coverageLegend, sentence,
-             trendEl, okvedEl, coverageEl, requirementsEl, num, percent, change, formatDate, formatDateTime };
+             trendEl, okvedEl, coverageEl, requirementsEl, num, percent, change, gain, formatDate, formatDateTime };
   },
   template: `
     <section>
@@ -391,7 +391,7 @@ export const SubjectDashboardTab = {
               <div class="kpi-value">{{ percent(data.forecast.wape_week, 0) }}</div>
               <div class="kpi-sub">в среднем за неделю</div>
               <div class="kpi-sub muted" v-if="data.forecast.skill_week !== null">
-                <span class="delta" :class="deltaClass(data.forecast.skill_week)">{{ change(data.forecast.skill_week) }}</span> против базовой модели</div>
+                <span class="delta words" :class="deltaClass(data.forecast.skill_week)">{{ gain(data.forecast.skill_week, ' базовой') }}</span></div>
             </template>
             <template v-else><div class="kpi-value muted">–</div><div class="kpi-sub muted">прогноз строится для РФ, округов и крупных субъектов</div></template>
           </div>
@@ -402,7 +402,7 @@ export const SubjectDashboardTab = {
             <template v-if="mainCoverage">
               <div class="kpi-value" :class="coverageClass(mainCoverage.trained === 0 ? -99 : mainCoverage.log2_ratio)">{{ mainCoverage.trained === 0 ? '0' : '×' + num(2 ** mainCoverage.log2_ratio, 2) }}</div>
               <div class="kpi-sub">к типичному субъекту, раздел {{ mainCoverage.okved_section }}</div>
-              <div class="kpi-sub muted" v-if="mainCoverage.adj_log2 !== null || mainCoverage.adj_zero">с поправкой на охват <b :class="adjClass(mainCoverage)">{{ adjShort(mainCoverage) }}</b></div>
+              <div class="kpi-sub muted" v-if="mainCoverage.adj_log2 !== null || mainCoverage.adj_zero">с поправкой на охват <b :class="adjClass(mainCoverage)">{{ adjShort(mainCoverage) }}</b><Help :text="ADJ_HELP" /></div>
             </template>
             <template v-else-if="data.territory.kind === 'country' && data.adjusted?.significant">
               <div class="kpi-value">{{ data.adjusted.significant.below + data.adjusted.significant.above }} из {{ data.adjusted.significant.regions }}</div>
@@ -418,7 +418,7 @@ export const SubjectDashboardTab = {
             <div class="kpi-title">Уровень безработицы (Росстат)</div>
             <div class="kpi-value">{{ num(data.labour.latest.value, 1) }} %</div>
             <div class="kpi-sub" v-if="data.labour.latest.previous !== null">
-              <span class="delta" :class="deltaClass(data.labour.latest.value - data.labour.latest.previous)">{{ (data.labour.latest.value - data.labour.latest.previous > 0 ? '+' : '') + num(data.labour.latest.value - data.labour.latest.previous, 1) }} п.п.</span> к прошлому месяцу
+              <span class="delta" :class="deltaClass(data.labour.latest.previous - data.labour.latest.value)">{{ (data.labour.latest.value - data.labour.latest.previous > 0 ? '+' : '') + num(data.labour.latest.value - data.labour.latest.previous, 1) }} п.п.</span> к прошлому месяцу
             </div>
             <div class="kpi-sub muted">{{ monthYear(data.labour.latest.period) }}<template v-if="data.labour.forecast">, прогноз {{ num(data.labour.forecast.yhat, 1) }} % на {{ monthYear(data.labour.forecast.day) }}</template></div>
           </div>
@@ -543,7 +543,7 @@ export const SubjectDashboardTab = {
             <p class="hint" v-else>Для территории нет разделов с достаточным числом ДПО-вакансий или данных 1-ПК.</p>
           </div>
           <div class="card rating">
-            <div class="section-head"><h3>Территории</h3>
+            <div class="section-head"><h3>Территории<Help :text="'Щелчок по строке открывает территорию. Обеспеченность показана в разделе «' + sectionName + '». Цвета те же, что на карте: красный – меньше типичного субъекта более чем на 20 %, синий – больше, серый – отличие в пределах погрешности. Прочерк означает, что в разделе за год меньше ' + (data.state.coverage_min_vacancies || 30) + ' ДПО-вакансий.'" /></h3>
               <div class="segmented">
                 <button :class="{ active: ratingLevel === 'region' }" @click="ratingLevel = 'region'">Субъекты</button>
                 <button :class="{ active: ratingLevel === 'federal_district' }" @click="ratingLevel = 'federal_district'">Округа</button>
@@ -562,28 +562,27 @@ export const SubjectDashboardTab = {
                   <th class="clickable num" @click="sortBy('change_28d')">Изм.{{ arrow('change_28d') }}</th>
                   <th class="clickable num" @click="sortBy('dpo_share')">Доля ДПО{{ arrow('dpo_share') }}</th>
                   <th class="clickable num" @click="sortBy('coverage_sort')" title="Обученных на ДПО-вакансию относительно типичного субъекта в выбранном разделе">Обеспеч.{{ arrow('coverage_sort') }}</th>
-                  <th class="clickable num" v-if="data.adjusted && ratingLevel === 'region'" @click="sortBy('adj_sort')" title="Обеспеченность с поправкой на разный охват субъектов порталом">С попр.{{ arrow('adj_sort') }}</th>
+                  <th class="clickable num" v-if="data.adjusted && ratingLevel === 'region'" @click="sortBy('adj_sort')" :title="ADJ_HELP">С попр.{{ arrow('adj_sort') }}</th>
                 </tr></thead>
                 <tbody>
                   <tr v-for="r in rating" :key="r.code" class="clickable" :class="{ selected: r.code === territory }" @click="select(r.code)">
                     <td>{{ r.name }}<div class="hint" v-if="ratingLevel === 'region'">{{ r.federal_district_name }}</div></td>
-                    <td class="num">{{ num(r.dpo_28d) }}</td>
-                    <td class="num"><span class="delta" :class="deltaClass(r.change_28d)">{{ change(r.change_28d) }}</span></td>
-                    <td class="num">{{ percent(r.dpo_share) }}</td>
+                    <td class="num" :title="placeIn(r.dpo_28d_rank, r.dpo_28d_of)">{{ num(r.dpo_28d) }}</td>
+                    <td class="num nowrap">{{ change(r.change_28d) }}</td>
+                    <td class="num" :title="placeIn(r.dpo_share_rank, r.dpo_share_of)">{{ percent(r.dpo_share) }}</td>
                     <td class="num" :class="coverageClass(r.coverage_zero ? -99 : r.coverage_log2)"
-                        :title="r.coverage_log2 === null && !r.coverage_zero ? 'Мало ДПО-вакансий в разделе или нет данных 1-ПК' : coverageText(r.coverage_log2, r.coverage_zero) + (r.rank_in_section ? ', ' + place(r.rank_in_section) : '')">{{ coverageShort(r) }}</td>
-                    <td class="num" v-if="data.adjusted && ratingLevel === 'region'" :class="adjClass(r)" :title="adjTitle(r)">{{ adjShort(r) }}</td>
+                        :title="r.coverage_log2 === null && !r.coverage_zero ? 'Мало ДПО-вакансий в разделе или нет данных 1-ПК' : coverageText(r.coverage_log2, r.coverage_zero) + (r.rank_in_section ? ', ' + place(r.rank_in_section, r.regions_in_section) : '')">{{ coverageShort(r) }}</td>
+                    <td class="num" v-if="data.adjusted && ratingLevel === 'region'" :class="adjClass(r)" :title="r.adj_rank ? place(r.adj_rank, r.adj_regions) + '. ' + sentence(adjTitle(r)) : adjTitle(r)">{{ adjShort(r) }}</td>
                   </tr>
                 </tbody>
               </table>
             </div>
-            <p class="hint chart-note">Красным отмечены числа ниже типичных более чем на 20 %, зелёным выше.<template v-if="data.adjusted && ratingLevel === 'region'"> Серым – отличие в пределах погрешности.</template><Help :text="'Щелчок по строке открывает территорию. Обеспеченность показана в разделе «' + sectionName + '». Прочерк означает, что в разделе за год меньше ' + (data.state.coverage_min_vacancies || 30) + ' ДПО-вакансий.'" /></p>
           </div>
         </div>
 
         <div class="card" id="part-gap">
           <h3>Где спрос на ДПО расходится с обучением</h3>
-          <p class="hint">Доля отрасли в ДПО-вакансиях и среди обученных. Справа разница в процентных пунктах.<Help :text="okvedHelp" /></p>
+          <p class="hint">Доля отрасли в ДПО-вакансиях и среди обученных. Справа разница в процентных пунктах, плюс означает перевес спроса, минус – перевес обучения.<Help :text="okvedHelp" /></p>
           <div ref="okvedEl" class="chart structure"></div>
           <p class="hint chart-note" v-if="data.index">Различие структур {{ data.index.mismatch_index === null ? '–' : num(data.index.mismatch_index, 2) }} (0 совпадают, 1 не пересекаются).<Help :text="'Спрос взят по ДПО-вакансиям с ' + formatDate(data.index.demand_from) + ' по ' + formatDate(data.index.demand_to) + '. Обучение взято из свода 1-ПК за ' + data.index.training_year + ' год (повышение квалификации и переподготовка). Доли разделов отражают прежде всего практику составления вакансий. В здравоохранении требование аккредитации указывается почти всегда, в других отраслях требование ДПО пишут редко.'" /></p>
           <p class="hint" v-else>Нет данных 1-ПК для территории.</p>
@@ -689,10 +688,10 @@ export const OpsDashboardTab = {
         grid: { left: 48, right: 48, top: 64, bottom: 28 },
         tooltip: { trigger: 'axis' },
         xAxis: { type: 'category', data: fr.map(r => `№${r.id}`), ...ax, splitLine: { show: false } },
-        yAxis: [{ type: 'value', name: 'WAPE', ...ax }, { type: 'value', name: 'с', ...ax, splitLine: { show: false } }],
+        yAxis: [{ type: 'value', name: 'WAPE, %', ...ax }, { type: 'value', name: 'с', ...ax, splitLine: { show: false } }],
         series: [
-          { name: 'WAPE выбранной модели', type: 'line', data: fr.map(r => r.wape_selected === null ? null : +r.wape_selected.toFixed(3)), itemStyle: { color: c.accent }, connectNulls: false },
-          { name: 'WAPE базовой модели', type: 'line', data: fr.map(r => r.wape_baseline === null ? null : +r.wape_baseline.toFixed(3)), lineStyle: { type: 'dashed' }, itemStyle: { color: '#8a94a6' } },
+          { name: 'WAPE выбранной модели', type: 'line', data: fr.map(r => r.wape_selected === null ? null : +(r.wape_selected * 100).toFixed(1)), itemStyle: { color: c.accent }, connectNulls: false },
+          { name: 'WAPE базовой модели', type: 'line', data: fr.map(r => r.wape_baseline === null ? null : +(r.wape_baseline * 100).toFixed(1)), lineStyle: { type: 'dashed' }, itemStyle: { color: '#8a94a6' } },
           { name: 'Длительность', type: 'bar', yAxisIndex: 1, data: fr.map(r => Math.round(r.duration_sec)), itemStyle: { color: c.border }, barMaxWidth: 18 },
         ] });
     }
@@ -839,7 +838,7 @@ export const OpsDashboardTab = {
                 <td class="num">{{ percent(s.success_share_30d, 0) }}<div class="hint">{{ plural(s.runs_30d, 'запуск', 'запуска', 'запусков') }}<template v-if="s.failed_30d">, <span class="text-danger">{{ s.failed_30d }} с ошибкой</span></template></div></td>
                 <td class="num">{{ num(s.received_30d) }}<div class="hint" :class="{ 'text-danger': s.rejected_30d }">{{ num(s.rejected_30d) }} ({{ percent(s.rejected_share_30d, 2) }})</div></td>
                 <td class="num">{{ formatDuration(s.avg_duration_sec_30d) }}</td>
-                <td class="nowrap">{{ formatMark(s.watermark) }}</td>
+                <td class="nowrap">{{ formatMark(s.watermark, s.code) }}</td>
               </tr>
             </tbody>
           </table>

@@ -2,17 +2,22 @@
 import { ref, nextTick, onMounted, onUnmounted } from '/static/vendor/vue.esm-browser.prod.js';
 
 // Подсказка «?» убирает пояснения с экрана: текст виден при наведении и фокусе.
-// Перевод строки в тексте сохраняется. У правого края окна подсказка раскрывается влево.
+// Перевод строки в тексте сохраняется. Подсказка стоит в координатах окна: блоки с прокруткой её не обрезают,
+// у правого края она сдвигается влево, у нижнего открывается вверх
+function placeTip(mark) {
+  const at = mark.getBoundingClientRect();
+  const tip = mark.querySelector('.help-tip');
+  const { width, height } = tip.getBoundingClientRect();
+  const { clientWidth, clientHeight } = document.documentElement;
+  const below = at.bottom + 6;
+  tip.style.left = `${Math.max(8, Math.min(at.left - 8, clientWidth - width - 8))}px`;
+  tip.style.top = `${below + height <= clientHeight - 8 ? below : Math.max(8, at.top - height - 6)}px`;
+}
+window.addEventListener('scroll', () => document.querySelectorAll('.help:hover, .help:focus').forEach(placeTip), { capture: true, passive: true });
+
 export const Help = {
   props: { text: { type: String, required: true } },
-  methods: {
-    place(event) {
-      const mark = event.currentTarget;
-      mark.classList.remove('to-left');
-      const tip = mark.querySelector('.help-tip').getBoundingClientRect();
-      mark.classList.toggle('to-left', tip.right > document.documentElement.clientWidth - 8);
-    },
-  },
+  methods: { place(event) { placeTip(event.currentTarget); } },
   template: `<span class="help" tabindex="0" role="note" :aria-label="text" @mouseenter="place" @focus="place">?<span class="help-tip">{{ text }}</span></span>`,
 };
 

@@ -5,7 +5,7 @@ import { themeColors, useChart, axisStyle, axisDay, num, percent, place, change,
 import { Help } from '/static/ui.js';
 import { readRoute, writeRoute } from '/static/route.js';
 import { onThemeChange } from '/static/theme.js';
-import { coverageShort, coverageClass, adjShort, adjClass, adjInterval, adjTitle } from '/static/region_map.js';
+import { ADJ_HELP, coverageShort, coverageClass, adjShort, adjClass, adjInterval, adjTitle } from '/static/region_map.js';
 
 const MAX = 4;
 const store = (key, value) => { try { localStorage.setItem(key, value); } catch { /* недоступно */ } };
@@ -120,7 +120,7 @@ export const CompareTab = {
     onThemeChange(draw);
     watch(section, (value, before) => { if (before && value !== data.value?.section) { store('dpo.subject.section', value); load(); } });
     return { MAX, data, error, busy, section, adding, others, codes, items, typical, sectionName, weeklyEl, kindsEl, add, remove, growth, short,
-             num, percent, place, change, formatDate, coverageShort, coverageClass, adjShort, adjClass, adjInterval, adjTitle };
+             num, percent, place, change, formatDate, coverageShort, coverageClass, adjShort, adjClass, adjInterval, adjTitle, ADJ_HELP };
   },
   template: `
     <section>
@@ -148,19 +148,22 @@ export const CompareTab = {
               <th>Типичный субъект<Help text="Медиана субъектов. У половины показатель больше, у половины меньше." /></th></tr></thead>
             <tbody>
               <tr><th>ДПО-вакансии за 28 дней</th>
-                <td v-for="r in items" :key="r.code"><b>{{ num(r.dpo_28d) }}</b><div class="hint">{{ growth(r) === null ? 'за прошлые 28 дней не было' : change(growth(r)) + ' к прошлым 28 дням' }}</div></td>
+                <td v-for="r in items" :key="r.code"><b>{{ num(r.dpo_28d) }}</b><div class="hint">{{ growth(r) === null ? 'за прошлые 28 дней не было' : change(growth(r)) + ' к прошлым 28 дням' }}</div>
+                  <div class="hint" v-if="r.dpo_28d_rank">{{ place(r.dpo_28d_rank, r.dpo_28d_of) }}</div></td>
                 <td>{{ num(typical.dpo_28d) }}</td></tr>
               <tr><th>Доля ДПО среди вакансий</th>
-                <td v-for="r in items" :key="r.code"><b>{{ percent(r.dpo_share) }}</b><div class="hint">из {{ num(r.vacancies_28d) }} вакансий</div></td>
+                <td v-for="r in items" :key="r.code"><b>{{ percent(r.dpo_share) }}</b><div class="hint">из {{ num(r.vacancies_28d) }} вакансий</div>
+                  <div class="hint" v-if="r.dpo_share_rank">{{ place(r.dpo_share_rank, r.dpo_share_of) }}</div></td>
                 <td>{{ percent(typical.dpo_share) }}</td></tr>
               <tr><th>Обучено за {{ data.state.training_year }} год, человек<Help text="Свод 1-ПК, повышение квалификации и переподготовка. Обучение учтено там, где находится учебная организация." /></th>
-                <td v-for="r in items" :key="r.code"><b>{{ num(r.trained_total) }}</b></td>
+                <td v-for="r in items" :key="r.code"><b>{{ num(r.trained_total) }}</b>
+                  <div class="hint" v-if="r.trained_total_rank">{{ place(r.trained_total_rank, r.trained_total_of) }}</div></td>
                 <td>{{ num(typical.trained_total) }}</td></tr>
               <tr><th>Обеспеченность<Help :text="'Обученных на одну ДПО-вакансию относительно типичного субъекта. Раздел ' + sectionName + '.'" /></th>
                 <td v-for="r in items" :key="r.code"><b :class="coverageClass(r.coverage_zero ? -99 : r.coverage_log2)">{{ coverageShort(r) }}</b>
-                  <div class="hint" v-if="r.rank_in_section">{{ place(r.rank_in_section) }}, 1 – наименьшая</div></td>
+                  <div class="hint" v-if="r.rank_in_section">{{ place(r.rank_in_section, r.regions_in_section) }}</div></td>
                 <td>×1</td></tr>
-              <tr v-if="data.adjusted"><th>С поправкой на охват портала<Help text="Спрос оценивается по вакантным местам Росстата и доле вакансий с требованием ДПО. Серым показаны субъекты, чьё отличие от типичного не выходит за погрешность." /></th>
+              <tr v-if="data.adjusted"><th>С поправкой на охват портала<Help :text="ADJ_HELP" /></th>
                 <td v-for="r in items" :key="r.code" :title="adjTitle(r)"><b :class="adjClass(r)">{{ adjShort(r) }}</b>
                   <div class="hint" v-if="adjInterval(r)">{{ adjInterval(r) }}</div>
                   <div class="hint" v-if="r.adj_rank">{{ place(r.adj_rank, r.adj_regions) }}</div></td>

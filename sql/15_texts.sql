@@ -10,7 +10,7 @@ comment on column core.vacancies.requires_dpo is 'Требуется ДПО (п�
 comment on column core.vacancies.requires_training is 'Требуется профобучение или допуск (удостоверение рабочей профессии, группа по электробезопасности, аттестация НАКС и по промбезопасности)';
 comment on table mart.training_coverage is 'Обеспеченность обучением, то есть обученных по 1-ПК на одну ДПО-вакансию относительно медианы субъектов по разделу ОКВЭД';
 comment on column mart.training_coverage.log2_ratio is 'log2(обученных на вакансию / медиана субъектов по разделу). Значение −1 означает вдвое меньше типичного субъекта, пусто – обученных нет';
-comment on column mart.training_coverage.rank_in_section is 'Место субъекта в разделе, 1 – наименьшая обеспеченность';
+comment on column mart.training_coverage.rank_in_section is 'Место субъекта в разделе, 1 – самая высокая обеспеченность';
 comment on table mart.alignment_index is 'Различие структуры обучения и спроса по разделам ОКВЭД. Справочно, отражает в основном долю здравоохранения в спросе';
 
 update core.specialisation_okved set note = 'Лесозаготовки относятся к разделу A, переработка к разделу C. Преобладает переработка'

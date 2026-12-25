@@ -38,7 +38,7 @@ insert into meta.lineage_nodes (code, layer, name, description, object_ref) valu
     ('core.vacant_jobs', 'core', 'Вакантные места по Росстату', 'Требуемые работники на конец квартала по субъектам и разделам ОКВЭД', 'core.vacant_jobs'),
     -- служебные данные и контроль качества
     ('meta.load_runs', 'meta', 'Журнал загрузок', 'Статусы запусков, счётчики записей, длительность', 'meta.load_runs'),
-    ('meta.quality_rules', 'meta', 'Правила контроля качества', '16 встроенных правил семи типов и контрольные соотношения из подписей бланка', 'meta.quality_rules'),
+    ('meta.quality_rules', 'meta', 'Правила контроля качества', 'Встроенные правила семи типов и контрольные соотношения из подписей бланка', 'meta.quality_rules'),
     ('meta.quarantine', 'meta', 'Карантин', 'Записи с нарушениями и решения методиста', 'meta.quarantine'),
     ('core.vacancies_effective', 'meta', 'Действующие вакансии', 'Представление без повторных публикаций и неподтверждённых нарушений', 'core.vacancies_effective'),
     ('core.form_1pk_values_effective', 'meta', 'Действующие значения 1-ПК', 'Представление с исправлениями методиста, без отклонённых', 'core.form_1pk_values_effective'),

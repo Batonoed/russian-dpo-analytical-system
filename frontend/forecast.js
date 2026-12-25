@@ -2,7 +2,7 @@
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from '/static/vendor/vue.esm-browser.prod.js';
 import { api, formatDateTime, latest } from '/static/api.js';
 import { Help } from '/static/ui.js';
-import { themeColors, useChart, axisDay, axisMonth, change as pct, formatDate } from '/static/charts.js';
+import { themeColors, useChart, axisDay, axisMonth, gain, formatDate, monthYear, percent } from '/static/charts.js';
 import { initial, writeRoute } from '/static/route.js';
 import { onThemeChange } from '/static/theme.js';
 
@@ -66,8 +66,10 @@ export const ForecastTab = {
       return [...list, 'all'];
     });
     const isMonthly = computed(() => data.value?.run?.frequency === 'month');
-    // Ряд с поправкой показан, только если в выбранном периоде есть дни до начала ежедневного сбора
-    const corrected = computed(() => !isMonthly.value && (data.value?.actual || [])
+    // История на графике прогноза: 12 недель или 3 года. Более ранняя нужна виду «Проверка на истории»
+    const recent = computed(() => (data.value?.actual || []).slice(isMonthly.value ? -36 : -84));
+    // Ряд с поправкой показан, только если на графике есть дни до начала ежедневного сбора
+    const corrected = computed(() => !isMonthly.value && view.value === 'forecast' && recent.value
       .some(a => a.observed !== undefined && Math.abs(a.value - a.observed) > 0.5));
     const horizonTitle = computed(() => isMonthly.value ? `${data.value.run.horizon_days} мес.` : `${data.value.run.horizon_days} дней`);
     // Ошибка выбранной модели и выигрыш против базовой
@@ -94,13 +96,13 @@ export const ForecastTab = {
       if (!d?.run) return;
       const c = themeColors();
       const series = [];
-      const actual = d.actual.map(a => [a.day, a.value]);
+      const actual = recent.value.map(a => [a.day, a.value]);
       if (view.value === 'forecast') {
         series.push({ name: corrected.value ? 'Факт (восстановленный)' : 'Факт', type: 'line', data: actual, symbol: 'none',
           lineStyle: { width: 2, color: c.text }, itemStyle: { color: c.text } });
         if (corrected.value) {
           // уровень дня в первом полном срезе, без поправки
-          series.push({ name: 'Наблюдалось в срезе', type: 'line', symbol: 'none', data: d.actual.map(a => [a.day, a.observed]),
+          series.push({ name: 'Наблюдалось в срезе', type: 'line', symbol: 'none', data: recent.value.map(a => [a.day, a.observed]),
             lineStyle: { width: 1, type: 'dotted', color: c.muted }, itemStyle: { color: c.muted } });
         }
         for (const code of usedModels.value) {
@@ -141,7 +143,7 @@ export const ForecastTab = {
                   data: series.map(s => s.name).filter(n => n !== 'interval-low') },
         tooltip: { trigger: 'axis', valueFormatter: v => v === undefined || v === null ? '–' : Number(v).toLocaleString('ru-RU', { maximumFractionDigits: isMonthly.value ? 2 : 0 }) },
         xAxis: { type: 'time', axisLabel: { color: c.muted, formatter: isMonthly.value ? axisMonth : axisDay }, axisLine: { lineStyle: { color: c.border } } },
-        yAxis: { type: 'value', name: d.target.unit, nameGap: 14, scale: isMonthly.value, nameTextStyle: { color: c.muted, align: 'left' }, axisLabel: { color: c.muted }, splitLine: { lineStyle: { color: c.border } } },
+        yAxis: { type: 'value', name: d.target.unit, nameGap: 14, scale: isMonthly.value, nameTextStyle: { color: c.muted, align: 'left' }, axisLabel: { color: c.muted, formatter: (v) => fmt(v, 2) }, splitLine: { lineStyle: { color: c.border } } },
         markLine: undefined,
         series: series.map((s, i) => i === 0 && view.value === 'backtest' ? { ...s, markLine: { symbol: 'none', label: { formatter: 'точка отсчёта', color: c.muted }, lineStyle: { color: c.muted, type: 'dotted' }, data: [{ xAxis: origin.value }] } } : s),
       });
@@ -151,7 +153,7 @@ export const ForecastTab = {
     onMounted(load);
     onThemeChange(draw);
     return { data, target, changeTarget, territory, shown, view, origin, origins, error, chartEl, load, metricRows, modelName, skillClass,
-             usedModels, buckets, isMonthly, corrected, horizonTitle, summary, fmt, pct, formatDate, BUCKET_TITLES, formatDateTime, MODEL_COLORS };
+             usedModels, buckets, isMonthly, corrected, horizonTitle, summary, fmt, gain, percent, formatDate, monthYear, BUCKET_TITLES, formatDateTime, MODEL_COLORS };
   },
   template: `
     <section>
@@ -188,14 +190,14 @@ export const ForecastTab = {
           </div>
           <div class="kpi-card">
             <div class="kpi-title">Ошибка (WAPE{{ isMonthly ? ', месяц' : ', сутки' }})</div>
-            <div class="kpi-value">{{ fmt(summary.all?.wape) }}</div>
-            <div class="kpi-sub" v-if="data.selected_model !== data.baseline_model"><span class="delta" :class="skillClass(summary.all)">{{ pct(summary.all?.skill_vs_baseline) }}</span> против базовой ({{ modelName(data.baseline_model) }})</div>
+            <div class="kpi-value">{{ percent(summary.all?.wape) }}</div>
+            <div class="kpi-sub" v-if="data.selected_model !== data.baseline_model"><span class="delta words" :class="skillClass(summary.all)">{{ gain(summary.all?.skill_vs_baseline, ' базовой') }}</span> ({{ modelName(data.baseline_model) }})</div>
             <div class="kpi-sub muted" v-else>это базовая модель, основные модели её не обогнали</div>
           </div>
           <div class="kpi-card" v-if="summary.week">
             <div class="kpi-title">Ошибка на недельных суммах</div>
-            <div class="kpi-value">{{ fmt(summary.week.wape) }}</div>
-            <div class="kpi-sub"><span class="delta" :class="skillClass(summary.week)">{{ pct(summary.week.skill_vs_baseline) }}</span> против базовой</div>
+            <div class="kpi-value">{{ percent(summary.week.wape) }}</div>
+            <div class="kpi-sub"><span class="delta words" :class="skillClass(summary.week)">{{ gain(summary.week.skill_vs_baseline, ' базовой') }}</span></div>
           </div>
           <div class="kpi-card" v-if="data.interval_check && data.interval_check.days">
             <div class="kpi-title">Попадание в интервал 80 %</div>
@@ -204,7 +206,7 @@ export const ForecastTab = {
           </div>
           <div class="kpi-card">
             <div class="kpi-title">Последний факт</div>
-            <div class="kpi-value" style="font-size: 20px">{{ formatDate(data.run.last_actual_day) }}</div>
+            <div class="kpi-value" style="font-size: 20px">{{ isMonthly ? monthYear(data.run.last_actual_day) : formatDate(data.run.last_actual_day) }}</div>
             <div class="kpi-sub muted">рядов в расчёте {{ data.run.series_count }}</div>
           </div>
         </div>
@@ -220,10 +222,10 @@ export const ForecastTab = {
               <tr v-for="r in metricRows" :key="r.territory + r.model" :class="{ selected: r.territory !== 'ALL' && r.model === data.selected_model }">
                 <td>{{ r.territory === 'ALL' ? 'все ряды' : 'эта территория' }}</td>
                 <td><span :style="{ color: MODEL_COLORS[r.model] }">■</span> {{ modelName(r.model) }}</td>
-                <td v-for="b in buckets" :key="b">{{ fmt(r[b]?.wape) }}</td>
-                <td v-if="!isMonthly">{{ fmt(r.week?.wape) }}</td>
+                <td v-for="b in buckets" :key="b" class="nowrap">{{ percent(r[b]?.wape) }}</td>
+                <td v-if="!isMonthly" class="nowrap">{{ percent(r.week?.wape) }}</td>
                 <td>{{ fmt(r.all?.mae, 1) }}</td><td>{{ fmt(r.all?.mase, 2) }}</td><td>{{ fmt(r.all?.bias, 1) }}</td>
-                <td :class="{ 'text-danger': Number(r.all?.skill_vs_baseline) < 0 }">{{ r.model === data.baseline_model ? 'базовая' : pct(r.all?.skill_vs_baseline) }}</td>
+                <td class="nowrap" :class="{ 'text-danger': Number(r.all?.skill_vs_baseline) < 0 }">{{ r.model === data.baseline_model ? 'базовая' : gain(r.all?.skill_vs_baseline) }}</td>
               </tr>
             </tbody>
           </table>
@@ -239,7 +241,7 @@ export const ForecastTab = {
             следующие периоды. Будущие значения ей недоступны.</p>
           <p v-if="!isMonthly"><b>Ограничение данных.</b> История до начала ежедневного сбора собрана из полного среза, где закрытых вакансий уже нет.
             Уровень восстановлен по кривой дожития вакансий, оценённой на архиве портала за 2018–2021 годы. На самом архиве такая поправка
-            снижает ошибку восстановленной истории по недельным суммам с 0,70 до 0,20. Остаточная неточность в старых днях сохраняется,
+            снижает ошибку восстановленной истории по недельным суммам с 70 до 20 %. Остаточная неточность в старых днях сохраняется,
             поэтому выводы по абсолютным значениям прошлых месяцев делайте осторожно (<code>docs/research/forecastability_sources.md</code>).</p>
           <p v-else>Ряды субъектов Росстата – выборочное обследование с заметной погрешностью, поэтому прогнозируются только
             Российская Федерация и федеральные округа.</p>

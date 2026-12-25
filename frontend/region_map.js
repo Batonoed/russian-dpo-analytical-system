@@ -10,16 +10,18 @@ const stored = (key) => { try { return localStorage.getItem(key); } catch { retu
 const store = (key, value) => { try { localStorage.setItem(key, value); } catch { /* недоступно */ } };
 
 // Обеспеченность хранится как log2 отношения к типичному субъекту. В пределах ±20 % – «на уровне типичного субъекта»
+export const side = (log2) => log2 < Math.log2(0.8) ? -1 : log2 > Math.log2(1.2) ? 1 : 0;
 export function coverageText(log2, zero = false) {
   if (zero) return 'обученных по 1-ПК нет';
   if (log2 === null || log2 === undefined) return '–';
   const f = 2 ** log2;
-  if (Math.abs(log2) < 0.263) return 'на уровне типичного субъекта';
+  if (!side(log2)) return 'на уровне типичного субъекта';
   const n = Number((f < 1 ? 1 / f : f).toFixed(1));
   return `в ${num(n, 1)} ${Number.isInteger(n) && n > 4 ? 'раз' : 'раза'} ${f < 1 ? 'меньше' : 'больше'} типичного субъекта`;
 }
 export const coverageShort = (r) => r.coverage_zero ? '0' : r.coverage_log2 === null || r.coverage_log2 === undefined ? '–' : `×${num(2 ** r.coverage_log2, 2)}`;
-export const coverageClass = (v) => v === null || v === undefined ? '' : v < -0.263 ? 'text-danger' : v > 0.263 ? 'text-ok' : '';
+// Красный и синий те же, что на карте
+export const coverageClass = (v) => v === null || v === undefined ? '' : ['text-danger', '', 'text-more'][side(v) + 1];
 export const adjShort = (r) => r.adj_zero ? '0' : r.adj_log2 === null || r.adj_log2 === undefined ? '–' : `×${num(2 ** r.adj_log2, 2)}`;
 // Интервал 95 % в разах, границы хранятся в единицах log2
 export const adjInterval = (r) => r.adj_low === null || r.adj_low === undefined ? ''
@@ -43,16 +45,58 @@ export function neighbours(regions, code) {
   return [own, ...near].map((r) => r.code).join(',');
 }
 
-// Шкала обеспеченности симметрична
+// Место с числом субъектов: «69-е место из 69». Первое у самого высокого значения, пусто, если показатель не рассчитан
+export const placeIn = (n, of) => n ? place(n, of) : '';
+const withPlace = (text, n, of) => n ? `${text}, ${place(n, of)}` : text;
+
+// Справка о поправке, общая для карты, дашборда и сравнения
+export const ADJ_HELP = ['Обеспеченность с учётом охвата портала. На «Работе России» размещают вакансии не все работодатели, и доля таких вакансий в субъектах разная. Где их на портале мало, обычная обеспеченность завышена.',
+  'Спрос здесь оценён по вакантным местам Росстата, умноженным на долю вакансий портала с требованием ДПО. ×2 означает вдвое больше обученных при том же спросе, чем у типичного субъекта.',
+  'Серым цветом и штриховкой отмечены отличия в пределах погрешности.'].join('\n\n');
+
+// Шкала обеспеченности симметрична и зависит от раздела ОКВЭД. text – значение, rank – место, line – строка подсказки, help – справка
 const METRICS = {
-  coverage: { name: 'Обеспеченность', value: (r) => r.coverage_zero ? -99 : r.coverage_log2, ratio: true },
-  adjusted: { name: 'С поправкой', value: (r) => r.adj_zero ? -99 : r.adj_log2, ratio: true },
-  dpo_share: { name: 'Доля ДПО', value: (r) => r.dpo_share, format: (v) => percent(v) },
-  dpo_28d: { name: 'ДПО за 28 дн.', value: (r) => r.dpo_28d, format: (v) => num(v) },
+  coverage: { name: 'Обеспеченность', help: 'Обученные по 1-ПК на одну ДПО-вакансию портала за год. Число сравнивается с типичным субъектом (медианой) в выбранном разделе ОКВЭД. ×2 означает вдвое больше, ×0,5 вдвое меньше.', value: (r) => r.coverage_zero ? -99 : r.coverage_log2, ratio: true, text: (r) => coverageShort(r), rank: (r) => r.rank_in_section,
+    line: (r) => r.coverage_zero || r.coverage_log2 !== null ? withPlace(`Обеспеченность ${coverageShort(r)}`, r.rank_in_section, r.regions_in_section) : 'Обеспеченность не рассчитана' },
+  adjusted: { name: 'С поправкой', help: ADJ_HELP, value: (r) => r.adj_zero ? -99 : r.adj_log2, ratio: true, text: (r) => adjShort(r), rank: (r) => r.adj_rank,
+    line: (r) => r.adj_zero || r.adj_log2 !== null ? withPlace(`С поправкой на охват портала ${adjShort(r)}`, r.adj_rank, r.adj_regions) + (r.adj_significant === false ? ', отличие в пределах погрешности' : '') : '' },
+  dpo_share: { name: 'Доля ДПО', help: 'Доля вакансий с требованием ДПО среди всех вакансий субъекта за последние 28 дней. Отрасли учтены все вместе.', value: (r) => r.dpo_share, format: (v) => percent(v), text: (r) => percent(r.dpo_share), rank: (r) => r.dpo_share_rank,
+    line: (r) => withPlace(`Доля ДПО ${percent(r.dpo_share)}`, r.dpo_share_rank, r.dpo_share_of) },
+  dpo_28d: { name: 'ДПО за 28 дн.', help: 'Вакансии с требованием ДПО, опубликованные за последние 28 дней. Отрасли учтены все вместе.', value: (r) => r.dpo_28d, format: (v) => num(v), text: (r) => num(r.dpo_28d), rank: (r) => r.dpo_28d_rank,
+    line: (r) => withPlace(`ДПО-вакансий за 28 дней ${num(r.dpo_28d)}`, r.dpo_28d_rank, r.dpo_28d_of) },
 };
 
 // Число и доля: на тёмном фоне больше – светлее, на светлом – темнее, иначе наибольшие значения сливаются с фоном
 const SEQUENCE = { dark: ['#1d3b5c', '#3f83c9', '#d6e9fb'], light: ['#dbe9f6', '#6baed6', '#08519c'] };
+const RATIO = ['#b2182b', '#ef8a62', '#e6e6e6', '#67a9cf', '#2166ac'];
+// Округа, которые целиком или почти целиком видны в виде «Европейская часть»
+const WEST = new Set(['FD-CEN', 'FD-NW', 'FD-S', 'FD-NC', 'FD-VOL']);
+
+// Середина контура, чтобы субъект из топа оказался в центре карты
+function middle(code) {
+  const xs = []; const ys = [];
+  const walk = (a) => typeof a[0] === 'number' ? (xs.push(a[0]), ys.push(a[1])) : a.forEach(walk);
+  walk(window.echarts.getMap('regions').geoJson.features.find((f) => f.properties.name === code).geometry.coordinates);
+  return [xs, ys].map((v) => (v.reduce((a, b) => Math.min(a, b)) + v.reduce((a, b) => Math.max(a, b))) / 2);
+}
+
+// Границы и цвета шкалы, общие для карты и топа. Верхние 5 % шкалу не растягивают
+function scaleOf(rows, metric) {
+  if (metric.ratio) return { low: -3, high: 3, colors: RATIO };
+  const sorted = rows.map(metric.value).filter((v) => v !== null && v !== undefined).sort((a, b) => a - b);
+  return { low: 0, high: sorted[Math.floor((sorted.length - 1) * 0.95)] || 1, colors: SEQUENCE[theme.value] };
+}
+
+const colorOf = (v, { low, high, colors }) => window.echarts.color.lerp((Math.min(high, Math.max(low, v)) - low) / (high - low), colors);
+
+// Топ по показателю: место, субъект, значение и цвет, которым он окрашен на карте
+function topRows(regions, metricKey) {
+  const metric = METRICS[metricKey];
+  const scale = scaleOf(regions.filter((r) => r.code !== '98'), metric);
+  return regions.filter((r) => metric.rank(r)).sort((a, b) => metric.rank(a) - metric.rank(b) || a.name.localeCompare(b.name, 'ru'))
+    .map((r) => ({ code: r.code, name: r.name, place: metric.rank(r), text: metric.text(r), weak: metricKey === 'adjusted' && r.adj_significant === false,
+                   color: colorOf(metric.value(r), scale) }));
+}
 
 let shapes = null;
 // Контуры субъектов загружаются один раз при первом показе карты
@@ -64,23 +108,25 @@ export function loadShapes() {
   return shapes;
 }
 
-function mapOption(regions, metricKey, chosenCode, europe, el) {
+function mapOption(regions, metricKey, chosenCode, europe, center, el) {
   const c = themeColors();
   const metric = METRICS[metricKey];
   const rows = regions.filter((r) => r.code !== '98');
   const byCode = Object.fromEntries(rows.map((r) => [r.code, r]));
-  const sorted = rows.map(metric.value).filter((v) => v !== null && v !== undefined && v !== -99).sort((a, b) => a - b);
-  // верхние 5 % не растягивают шкалу
-  const top = sorted[Math.floor((sorted.length - 1) * 0.95)] || 1;
-  const [low, high] = metric.ratio ? [-3, 3] : [0, top];
+  const scale = scaleOf(rows, metric);
+  const { low, high, colors } = scale;
   const area = (r) => {
     const v = metric.value(r);
-    const itemStyle = r.code === chosenCode ? { borderColor: c.text, borderWidth: 2.5 } : {};
+    const known = v !== null && v !== undefined;
+    const itemStyle = {};
     // штриховка – отличие от типичного субъекта в пределах погрешности
     if (metricKey === 'adjusted' && r.adj_significant === false) {
       itemStyle.decal = { symbol: 'rect', color: 'rgba(0,0,0,0.45)', dashArrayX: [1, 0], dashArrayY: [1.5, 5], rotation: -Math.PI / 4 };
     }
-    return { name: r.code, value: v === null || v === undefined ? NaN : Math.min(high, Math.max(low, v)), itemStyle };  // за краями шкалы – крайний цвет
+    const item = { name: r.code, value: known ? Math.min(high, Math.max(low, v)) : NaN, itemStyle };  // за краями шкалы – крайний цвет
+    // выбранный субъект рисуется поверх соседей в своём цвете и светится по контуру
+    if (r.code === chosenCode) Object.assign(item, { selected: true, select: { label: { show: false }, itemStyle: { areaColor: known ? colorOf(v, scale) : c.surface, borderColor: c.text, borderWidth: 2.5, shadowColor: c.accent, shadowBlur: 22 } } });
+    return item;
   };
   // Размеры в км: вся страна 8200 × 4400, европейская часть 3600 × 2600
   const [w, h] = [el.clientWidth - 16, el.clientHeight - 48];
@@ -90,26 +136,27 @@ function mapOption(regions, metricKey, chosenCode, europe, el) {
     tooltip: { trigger: 'item', confine: true, formatter: (p) => {
       const r = byCode[p.name];
       if (!r) return '';
-      const covered = r.coverage_zero || r.coverage_log2 !== null;
-      return `<b>${r.name}</b><br>ДПО-вакансий за 28 дней ${num(r.dpo_28d)}, доля ${percent(r.dpo_share)}<br>`
-        + (covered ? `Обеспеченность ${coverageShort(r)}${r.rank_in_section ? `, ${place(r.rank_in_section)}` : ''}` : 'Обеспеченность не рассчитана')
-        + (r.adj_zero || r.adj_log2 !== null ? `<br>С поправкой на охват портала ${adjShort(r)}${r.adj_significant === false ? ', отличие в пределах погрешности' : ''}` : '');
+      // выбранный показатель первым, под названием: по нему окрашена карта
+      const keys = [metricKey, ...Object.keys(METRICS).filter((k) => k !== metricKey)];
+      const [first, ...rest] = keys.map((k) => METRICS[k].line(r));
+      return [`<b>${r.name}</b>`, first && `<b>${first}</b>`, ...rest].filter(Boolean).join('<br>');
     } },
     visualMap: {
       type: 'continuous', calculable: false, hoverLink: false, backgroundColor: c.surface, padding: [6, 12], orient: 'horizontal', left: 'center', bottom: 0, itemHeight: 160, itemWidth: 12,
       min: low, max: high, textStyle: { color: c.muted },
-      text: metric.ratio ? ['×8 и больше', '÷8 и меньше'] : [`${metric.format(top)} и больше`, '0'],
-      inRange: { color: metric.ratio ? ['#b2182b', '#ef8a62', '#e6e6e6', '#67a9cf', '#2166ac'] : SEQUENCE[theme.value] },
+      text: metric.ratio ? ['×8 и больше', '÷8 и меньше'] : [`${metric.format(high)} и больше`, '0'],
+      inRange: { color: colors },
       outOfRange: { color: c.surface },
     },
     series: [{ type: 'map', map: 'regions', aspectScale: 1, roam: 'move',
-      ...(europe ? { zoom: europeZoom, center: [-3150, 1450] } : { zoom: 1 }), selectedMode: false,
-      top: 8, bottom: 40, left: 8, right: 8, label: { show: false }, emphasis: { label: { show: false }, itemStyle: { areaColor: '#f6c344' } },
+      zoom: europe ? europeZoom : 1, center: center || (europe ? [-3150, 1450] : undefined), selectedMode: 'single',
+      top: 8, bottom: 40, left: 8, right: 8, label: { show: false },
+      emphasis: { label: { show: false }, itemStyle: { areaColor: 'inherit', borderColor: c.text, borderWidth: 2 } },  // цвет шкалы под курсором остаётся
       itemStyle: { areaColor: c.surface, borderColor: c.muted, borderWidth: 0.5 }, data: rows.map(area) }],
   };
 }
 
-// Карта с выбором показателя и масштаба. Слот – отбор справа от переключателей
+// Карта с выбором показателя и масштаба. Слот – раздел ОКВЭД, нужен только обеспеченности
 const RegionMap = {
   components: { Help },
   props: { regions: { type: Array, required: true }, sectionName: { type: String, default: '' }, selected: { type: String, default: '' } },
@@ -117,45 +164,64 @@ const RegionMap = {
   setup(props, { emit }) {
     const el = ref(null);
     const metric = ref(METRICS[stored('dpo.map.metric')] ? stored('dpo.map.metric') : 'coverage');
-    const europe = ref(false);
+    const view = ref('country');  // country, europe или top
     const error = ref('');
+    const top = computed(() => view.value === 'top' && theme.value ? topRows(props.regions, metric.value) : []);
+    let spot = '';                // субъект из топа, на котором откроется подсказка
+    let center = null;            // сдвиг карты мышью или к субъекту из топа
+    let chart = null;
     const draw = useChart(el);
     async function render() {
       try { await loadShapes(); error.value = ''; } catch { error.value = 'Контуры субъектов не загрузились. Обновите страницу'; return; }
       await nextTick();
       if (!el.value) return;
-      const chart = draw(mapOption(props.regions, metric.value, props.selected, europe.value, el.value),
-                         { click: (p) => { if (p.name) emit('select', p.name); } });
+      chart = draw(mapOption(props.regions, metric.value, props.selected, view.value === 'europe', center, el.value),
+                   { click: (p) => { if (p.name) emit('select', p.name); }, georoam: () => { center = chart.getOption().series[0].center; } });
       chart?.resize();
+      if (chart && spot) { chart.dispatchAction({ type: 'showTip', seriesIndex: 0, name: spot }); spot = ''; }
+    }
+    function show(next) { view.value = next; center = null; }
+    // Субъект из топа: карта открывается в том виде, где он крупнее, и подсвечивает его
+    function locate(row) {
+      const west = WEST.has(props.regions.find((x) => x.code === row.code).federal_district_code);
+      show(west ? 'europe' : 'country');
+      spot = row.code; center = west ? middle(row.code) : null;
+      emit('select', row.code);
     }
     watch(metric, (v) => store('dpo.map.metric', v));
-    watch([metric, europe, () => props.regions, () => props.selected], render);
+    watch([metric, view, () => props.regions, () => props.selected], render);
     onMounted(render);
     onThemeChange(render);
-    return { el, metric, europe, error, theme, METRICS };
+    return { el, metric, view, show, top, locate, error, theme, METRICS };
   },
   template: `
     <div class="card">
       <div class="section-head wrap"><h3>Карта субъектов</h3>
+        <div class="with-help"><div class="segmented">
+          <button v-for="(m, key) in METRICS" :key="key" :class="{ active: metric === key }" :title="m.help" @click="metric = key">{{ m.name }}</button>
+        </div><Help :text="METRICS[metric].help" /></div>
         <div class="segmented">
-          <button v-for="(m, key) in METRICS" :key="key" :class="{ active: metric === key }" @click="metric = key">{{ m.name }}</button>
+          <button :class="{ active: view === 'country' }" @click="show('country')">Вся страна</button>
+          <button :class="{ active: view === 'europe' }" @click="show('europe')">Европейская часть</button>
+          <button :class="{ active: view === 'top' }" @click="show('top')">Топ субъектов</button>
         </div>
-        <div class="segmented">
-          <button :class="{ active: !europe }" @click="europe = false">Вся страна</button>
-          <button :class="{ active: europe }" @click="europe = true">Европейская часть</button>
-        </div>
-        <slot></slot>
+        <slot v-if="METRICS[metric].ratio"></slot>
       </div>
       <p v-if="error" class="error">{{ error }}</p>
       <p class="print-only hint">Показатель «{{ METRICS[metric].name }}».</p>
-      <div ref="el" class="chart map"></div>
-      <p class="hint chart-note"><template v-if="METRICS[metric].ratio">Раздел {{ sectionName }}. Красный – обучения меньше, чем у типичного субъекта, синий – больше.<template v-if="metric === 'adjusted'"> Штриховка – отличие в пределах погрешности.</template></template><template v-else>Чем {{ theme === 'dark' ? 'светлее' : 'темнее' }}, тем больше.</template> Без заливки – нет данных.<Help text="Щелчок выбирает субъект, карту можно двигать мышью. Обучение учтено там, где находится учебная организация, поэтому красный цвет говорит о малом объёме местного обучения. Нехватку обученных работников он не доказывает. Обеспеченность не рассчитывается, если ДПО-вакансий меньше 30 или нет свода 1-ПК. Федеральная территория «Сириус» есть только в таблице дашборда. Контуры – Natural Earth." /></p>
+      <div v-if="view === 'top'" class="map-top"><ol>
+        <li v-for="r in top" :key="r.code"><button type="button" :class="{ active: r.code === selected }" :title="r.name" @click="locate(r)">
+          <span>{{ r.place }}</span><i :style="{ background: r.color }"></i><span>{{ r.name }}</span><b :class="{ muted: r.weak }">{{ r.text }}</b></button></li>
+      </ol></div>
+      <div v-else ref="el" class="chart map"></div>
+      <p v-if="view === 'top'" class="hint chart-note"><template v-if="METRICS[metric].ratio">Раздел {{ sectionName }}. </template>Щелчок показывает субъект на карте.<template v-if="metric === 'adjusted'"> Серым – отличие в пределах погрешности.</template></p>
+      <p v-else class="hint chart-note"><template v-if="METRICS[metric].ratio">Раздел {{ sectionName }}. Красный – обучения меньше, чем у типичного субъекта, синий – больше.<template v-if="metric === 'adjusted'"> Штриховка – отличие в пределах погрешности.</template></template><template v-else>Чем {{ theme === 'dark' ? 'светлее' : 'темнее' }}, тем больше.</template> Без заливки – нет данных.<Help text="Щелчок выбирает субъект, карту можно двигать мышью. Первое место занимает субъект с самым высоким значением показателя. Обучение учтено там, где находится учебная организация, поэтому красный цвет говорит о малом объёме местного обучения. Нехватку обученных работников он не доказывает. Обеспеченность не рассчитывается, если ДПО-вакансий меньше 30 или нет свода 1-ПК. Федеральная территория «Сириус» есть только в таблице дашборда. Контуры – Natural Earth." /></p>
     </div>`,
 };
 
 // Вкладка «Карта субъектов» во всю ширину окна
 export const RegionMapTab = {
-  components: { RegionMap },
+  components: { RegionMap, Help },
   emits: ['open'],
   setup(props, { emit }) {
     const data = ref(null);
@@ -189,7 +255,7 @@ export const RegionMapTab = {
     function openDashboard() { emit('open', 'subject-dashboard', { territory: selected.value, section: section.value }); }
     onMounted(load);
     return { data, error, busy, section, selected, region, named, sectionName, load, openDashboard, openCompare,
-             num, percent, place, formatDate, coverageText, coverageShort, coverageClass, adjShort, adjInterval, adjClass };
+             ADJ_HELP, num, percent, placeIn, formatDate, coverageText, coverageShort, coverageClass, adjShort, adjInterval, adjClass };
   },
   template: `
     <section class="region-map-tab">
@@ -210,16 +276,18 @@ export const RegionMapTab = {
           <template v-if="region">
             <p class="hint">{{ region.federal_district_name }}</p>
             <dl>
-              <dt>ДПО-вакансий за 28 дней</dt><dd>{{ num(region.dpo_28d) }}</dd>
-              <dt>Доля ДПО в вакансиях</dt><dd>{{ percent(region.dpo_share) }}</dd>
-              <dt>Обеспеченность обучением</dt>
+              <dt>ДПО-вакансий за 28 дней</dt>
+              <dd><b>{{ num(region.dpo_28d) }}</b><div class="hint" v-if="region.dpo_28d_rank">{{ placeIn(region.dpo_28d_rank, region.dpo_28d_of) }}</div></dd>
+              <dt>Доля ДПО в вакансиях</dt>
+              <dd><b>{{ percent(region.dpo_share) }}</b><div class="hint" v-if="region.dpo_share_rank">{{ placeIn(region.dpo_share_rank, region.dpo_share_of) }}</div></dd>
+              <dt>Обеспеченность обучением<div class="hint" v-if="sectionName">раздел {{ sectionName }}</div></dt>
               <dd><b :class="coverageClass(region.coverage_zero ? -99 : region.coverage_log2)">{{ coverageShort(region) }}</b>
-                <div class="hint" v-if="region.coverage_zero || region.coverage_log2 !== null">{{ coverageText(region.coverage_log2, region.coverage_zero) }}<template v-if="region.rank_in_section">, {{ place(region.rank_in_section) }}</template></div>
+                <div class="hint" v-if="region.coverage_zero || region.coverage_log2 !== null">{{ coverageText(region.coverage_log2, region.coverage_zero) }}<template v-if="region.rank_in_section"><br>{{ placeIn(region.rank_in_section, region.regions_in_section) }}</template></div>
                 <div class="hint" v-else>мало ДПО-вакансий в разделе или нет данных 1-ПК</div></dd>
               <template v-if="data.adjusted">
-                <dt>С поправкой на охват портала</dt>
+                <dt>С поправкой на охват портала<Help :text="ADJ_HELP" /></dt>
                 <dd><b :class="adjClass(region)">{{ adjShort(region) }}</b>
-                  <div class="hint" v-if="region.adj_log2 !== null">{{ region.adj_significant === false ? 'отличие в пределах погрешности' : coverageText(region.adj_log2) }}<template v-if="adjInterval(region)"><br>интервал 95 % {{ adjInterval(region) }}</template></div>
+                  <div class="hint" v-if="region.adj_log2 !== null">{{ region.adj_significant === false ? 'отличие в пределах погрешности' : coverageText(region.adj_log2) }}<template v-if="region.adj_rank"><br>{{ placeIn(region.adj_rank, region.adj_regions) }}</template><template v-if="adjInterval(region)"><br>интервал 95 % {{ adjInterval(region) }}</template></div>
                   <div class="hint" v-else-if="!region.adj_zero">мало ДПО-вакансий или нет данных Росстата</div></dd>
                 <template v-if="region.adj_check !== null">
                   <dt>То же по вакансиям за год</dt><dd>×{{ num(2 ** region.adj_check, 2) }}</dd>

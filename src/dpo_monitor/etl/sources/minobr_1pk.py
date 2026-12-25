@@ -113,6 +113,16 @@ def expected_types(year: int) -> tuple[str, ...]:
     return (".xlsx", ".xls")
 
 
+def form_years(row: dict) -> str:
+    """Годы действия версии бланка. Ими версия называется в журнале и на экранах, внутренний номер человеку ничего не говорит."""
+    first, last = row["valid_from_year"], row["valid_to_year"]
+    return f"{first} г." if first == last else f"{first}–{last} гг."
+
+
+def version_years(conn, version_id: int) -> str:
+    return form_years(conn.execute("select valid_from_year, valid_to_year from core.form_versions where id = %s", (version_id,)).fetchone())
+
+
 def check_year(year: int, workbooks: dict) -> None:
     """Год в заголовках книг свода совпадает с годом загрузки. Книги без года в заголовке не мешают."""
     years = Counter(wb.year for wb in workbooks.values() if getattr(wb, "year", None))
@@ -355,7 +365,7 @@ class Minobr1PkSource(Source):
         if row:
             conn.execute("update core.form_versions set valid_from_year = least(valid_from_year, %s), "
                          "valid_to_year = greatest(valid_to_year, %s) where id = %s", (year, year, row["id"]))
-            ctx.info(f"{year} – бланк совпадает с версией №{row['id']} ({row['valid_from_year']}–{row['valid_to_year']})")
+            ctx.info(f"{year} – бланк совпадает с версией {form_years(row)}")
             if not conn.execute("select 1 from core.form_cells where version_id = %s limit 1", (row["id"],)).fetchone():
                 self._write_cells(ctx, conn, row["id"], reference, same)
             return row["id"], signature
@@ -374,7 +384,7 @@ class Minobr1PkSource(Source):
                                 [(version_id, code, r.no, r.name, r.indent) for r in s.rows.values()])
                 cur.executemany("insert into core.form_columns (version_id, section_code, col_no, caption) values (%s, %s, %s, %s)",
                                 [(version_id, code, no, caption) for no, caption in s.columns.items()])
-        ctx.info(f"{year} – создана новая версия бланка №{version_id}, разделов {len(reference.sections)}")
+        ctx.info(f"{year} – создана новая версия бланка, разделов {len(reference.sections)}")
         self._write_cells(ctx, conn, version_id, reference, same)
         return version_id, signature
 
@@ -394,7 +404,7 @@ class Minobr1PkSource(Source):
             cur.executemany("""insert into core.form_cells (version_id, section_code, row_no, col_no, is_input)
                                values (%s, %s, %s, %s, %s) on conflict do nothing""", rows)
         x_cells = sum(1 for r in rows if not r[4])
-        ctx.info(f"Реестр ячеек бланка №{version_id} – полей ввода {len(rows) - x_cells}, ячеек «Х» {x_cells} "
+        ctx.info(f"Реестр ячеек бланка {version_years(conn, version_id)} – полей ввода {len(rows) - x_cells}, ячеек «Х» {x_cells} "
                  f"(по разметке {len(workbooks)} книг)")
 
     @staticmethod
@@ -403,7 +413,7 @@ class Minobr1PkSource(Source):
         for version_id, counts in stats.items():
             titles = {"defined": "определено показателей", "same": "совпало", "label": "перенумеровано", "leaf": "по нижнему уровню шапки",
                       "expert": "задано экспертом", "new": "без пары в текущем бланке"}
-            ctx.info(f"Справочник показателей, версия бланка №{version_id} – " +
+            ctx.info(f"Справочник показателей, бланк {version_years(conn, version_id)} – " +
                      ", ".join(f"{titles[k]} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1])))
         return bool(stats)
 
@@ -433,18 +443,18 @@ class Minobr1PkSource(Source):
             ctx.check_cancelled()
             path = paths.runtime_root() / row["storage_path"]
             if not path.exists():
-                ctx.warning(f"Версия бланка №{row['id']} – архив {path.name} не найден, реестр ячеек не заполнен")
+                ctx.warning(f"Бланк {row['year']} г. – архив {path.name} не найден, реестр ячеек не заполнен")
                 continue
             member = next(((name, data) for name, data in workbook_files(path.name, path.read_bytes())
                            if name.rsplit("/", 1)[-1] == row["workbook_name"]), None)
             if member is None:
-                ctx.warning(f"Версия бланка №{row['id']} – в архиве нет книги {row['workbook_name']}")
+                ctx.warning(f"Бланк {row['year']} г. – в архиве нет книги {row['workbook_name']}")
                 continue
             workbook = parse_workbook(member[1], member[0])
             with connection("etl") as conn:
                 signature = conn.execute("select signature from core.form_versions where id = %s", (row["id"],)).fetchone()["signature"]
                 if workbook.structure_signature() != signature:
-                    ctx.warning(f"Версия бланка №{row['id']} – структура книги {row['workbook_name']} не совпадает с версией")
+                    ctx.warning(f"Бланк {row['year']} г. – структура книги {row['workbook_name']} не совпадает с версией")
                     continue
                 self._write_cells(ctx, conn, row["id"], workbook, [workbook])
         with connection("etl") as conn:

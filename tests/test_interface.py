@@ -23,7 +23,7 @@ CYRILLIC = re.compile("[А-Яа-яЁё]")
 CODE = re.compile(r"^(,? ?[а-я]+(_[а-я]+)?:|[а-я]+_[а-я]+|переподготовка|удостоверение|аттестация|профобучение|дпо|е|Русский|https://\S+"
                   r"|/\*.*|.*\.replace\(.*|.*\[[аА]-[яЯ].*|\) МСК/g,|АО|обл\.|Медицинская сестра)$")
 # Русская ветка функций, у которых для английского есть своя
-BRANCH = {"api.js": {"-го числа"}, "charts.js": {"-е место", "из"}}
+BRANCH = {"api.js": {"-го числа", "квартал"}, "charts.js": {"-е место", "из"}}
 
 
 @pytest.mark.parametrize("path", MODULES, ids=lambda p: p.name)
@@ -98,6 +98,18 @@ def test_time_zone_and_schedule(modules):
     assert seen == ["25.12.2026 03:49", "Сбор 24.12.2026 18:00 не удался", "по будням в 13:30", "с воскресенья по четверг в 23:00",
                     "по воскресеньям в 23:00", "1-го числа в 03:00", "1-го числа в 02:00 (UTC+6)", "каждый день в 22:15", True, None,
                     "2026-12-25 07:08:31,575 INFO x"]
+
+
+@pytest.mark.skipif(NODE is None, reason="нужен Node.js")
+def test_source_marks(modules):
+    """У рядов Росстата отметка – первый день месяца или квартала, на экране показан сам период."""
+    seen = run_node(modules, """
+        globalThis.window = { addEventListener() {} }; globalThis.localStorage = { getItem: () => null, setItem() {} };
+        globalThis.document = { documentElement: { lang: 'ru' } };
+        const { formatMark } = await import('./api.mjs');
+        console.log(JSON.stringify([['2026-09-01', 'rosstat_labour'], ['2026-04-01', 'rosstat_vacant'], ['2026-10-01', 'rosstat_vacant'],
+          ['2026-12-25', 'cbr_key_rate'], ['2025', 'minobr_1pk'], [null, 'rosstat_vacant']].map((x) => formatMark(...x))));""")
+    assert seen == ["сентябрь 2026", "2 квартал 2026", "4 квартал 2026", "25.12.2026", "2025", "–"]
 
 
 @pytest.mark.skipif(NODE is None, reason="нужен Node.js")

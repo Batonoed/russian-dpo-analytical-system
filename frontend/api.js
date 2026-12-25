@@ -51,8 +51,14 @@ export function latest() {
 }
 
 // Метка загрузки: время и дата ISO показываются как обычно, год – как есть
-export function formatMark(value) {
+export function formatMark(value, source = '') {
   if (!value) return '–';
+  // У рядов Росстата отметка – первый день последнего месяца или квартала с данными, как дата она читается неверно
+  if (source === 'rosstat_labour') return new Date(`${value}T00:00:00`).toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' }).replace(/ г\.$/, '');
+  if (source === 'rosstat_vacant') {
+    const quarter = Math.ceil(Number(value.slice(5, 7)) / 3);
+    return lang === 'en' ? `Q${quarter} ${value.slice(0, 4)}` : `${quarter} квартал ${value.slice(0, 4)}`;
+  }
   if (/^\d{4}-\d{2}-\d{2}T/.test(value)) return formatDateTime(value);
   return /^\d{4}-\d{2}-\d{2}$/.test(value) ? value.split('-').reverse().join('.') : value;
 }

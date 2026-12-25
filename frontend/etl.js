@@ -23,6 +23,7 @@ const TRIGGER = { manual: 'Вручную', schedule: 'По расписанию
 export function formatDuration(sec) {
   if (sec == null) return '–';
   const s = Math.round(sec);
+  if (s >= 3600) return `${Math.floor(s / 3600)} ч ${Math.floor(s % 3600 / 60)} мин`;
   return s < 60 ? `${s} с` : `${Math.floor(s / 60)} мин ${s % 60} с`;
 }
 
@@ -262,7 +263,7 @@ export const SourcesTab = {
                 <div class="hint" v-if="!s.is_enabled">источник отключён</div>
               </td>
               <td class="nowrap"><StatusBadge :status="s.last_status" /><div class="hint">{{ formatDateTime(s.last_finished_at) }}</div></td>
-              <td class="nowrap">{{ formatMark(s.watermark) }}</td>
+              <td class="nowrap">{{ formatMark(s.watermark, s.code) }}</td>
               <td class="actions">
                 <button class="primary" :disabled="!s.is_enabled || active(s)" @click="run(s)">{{ active(s) ? 'Идёт загрузка' : 'Запустить' }}</button>
                 <MoreMenu :items="more(s)" :label="'Ещё действия: ' + s.name" />
@@ -356,12 +357,13 @@ export const PipelineTab = {
     onMounted(async () => { try { sources.value = await api('GET', '/api/etl/sources'); } catch { /* список фильтра */ } });
     usePolling(load, 3000);
     const summary = computed(() => {
-      const done = runs.value.filter(r => r.finished_at);
+      // Медиана успешных загрузок. Среднее портят редкие долгие загрузки и прерванные запуски
+      const done = runs.value.filter(r => ['success', 'partial'].includes(r.status)).map(r => Number(r.duration_sec || 0)).sort((a, b) => a - b);
       return {
         total: runs.value.length,
         failed: runs.value.filter(r => r.status === 'failed').length,
         active: runs.value.filter(r => r.status === 'running' || r.status === 'queued').length,
-        avg: done.length ? done.reduce((a, r) => a + Number(r.duration_sec || 0), 0) / done.length : null,
+        usual: done.length ? (done[(done.length - 1) >> 1] + done[done.length >> 1]) / 2 : null,
       };
     });
     // Год свода для «Скачать вручную»: у плановой загрузки – год, на котором она остановилась
@@ -389,7 +391,7 @@ export const PipelineTab = {
         <div class="kpi"><span>{{ summary.total }}</span>{{ word(summary.total, 'запуск', 'запуска', 'запусков') }}</div>
         <div class="kpi"><span>{{ summary.active }}</span>{{ word(summary.active, 'активный', 'активных', 'активных') }}</div>
         <div class="kpi"><span :class="{ 'text-danger': summary.failed }">{{ summary.failed }}</span>с ошибкой</div>
-        <div class="kpi"><span>{{ formatDuration(summary.avg) }}</span>средняя длительность</div>
+        <div class="kpi" title="Медиана успешных загрузок. Половина короче, половина дольше"><span>{{ formatDuration(summary.usual) }}</span>обычная длительность</div>
       </div>
       <div class="table-wrap">
         <table class="runs">
@@ -416,7 +418,7 @@ export const PipelineTab = {
         </div>
         <dl class="props">
           <dt>Статус</dt><dd><StatusBadge :status="selected.status" :message="selected.error_message" /></dd>
-          <dt>Метка до / после</dt><dd>{{ formatMark(selected.watermark_before) }} → {{ formatMark(selected.watermark_after) }}</dd>
+          <dt>Метка до / после</dt><dd>{{ formatMark(selected.watermark_before, selected.source_code) }} → {{ formatMark(selected.watermark_after, selected.source_code) }}</dd>
           <dt>Без изменений</dt><dd>{{ num(selected.records_unchanged) }}</dd>
           <dt v-if="Object.keys(selected.params).length">Параметры</dt><dd v-if="Object.keys(selected.params).length"><code>{{ JSON.stringify(selected.params) }}</code></dd>
           <dt v-if="selected.error_title">Причина</dt><dd v-if="selected.error_title">{{ selected.error_title }}</dd>

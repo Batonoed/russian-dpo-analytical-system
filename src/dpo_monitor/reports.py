@@ -8,6 +8,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from dpo_monitor.forecast import versus
 from dpo_monitor.safe_export import neutralize_formulas
 
 HEAD_FILL = PatternFill("solid", fgColor="DDE6F3")
@@ -105,7 +106,7 @@ def _summary(book: Workbook, data: dict) -> None:
             ("Прогноз ДПО-вакансий на 7 дней", _int(forecast["next_7"]),
              f"модель {forecast['model_name']}, ошибка недельной суммы {_share(forecast.get('wape_week'))}"),
             ("Прогноз ДПО-вакансий на 28 дней", _int(forecast["next_28"]),
-             f"выигрыш против базовой модели {_share(forecast.get('skill_week'))}"),
+             versus(forecast.get("skill_week"), "базовой модели")),
             ("Расчёт прогноза", _moment(forecast["finished_at"]), f"последний факт {_day(forecast['last_actual_day'])}"),
         ]
     own = [c for c in data["coverage"] if c["log2_ratio"] is not None]
@@ -230,7 +231,8 @@ def _coverage(book: Workbook, data: dict) -> None:
     sheet.append([])
     if data["coverage"]:
         sheet.append(["Обеспеченность – двоичный логарифм отношения обученных на одну ДПО-вакансию к типичному субъекту "
-                      "того же раздела. Ноль – как у типичного субъекта, плюс один – вдвое больше, минус один – вдвое меньше."])
+                      "того же раздела. Ноль – как у типичного субъекта, плюс один – вдвое больше, минус один – вдвое меньше. "
+                      "Первое место в разделе у субъекта с самой высокой обеспеченностью."])
         sheet.append(["Поправка учитывает, что портал «Работа России» по-разному охватывает субъекты. Спрос оценён по вакантным "
                       "местам Росстата и доле вакансий портала с требованием ДПО. Обучение и вакантные места взяты в среднем "
                       "за одни и те же три года."])
@@ -250,13 +252,16 @@ def _rating(book: Workbook, data: dict) -> None:
     section = next((s for s in data["sections"] if s["okved_row_no"] == data["section"]), None)
     title = f"раздел {section['okved_section']}" if section else "выбранный раздел"
     sheet = _sheet(book, "Рейтинг территорий",
-                   ["Территория", "Вид", "ДПО-вакансий за 28 дней", "Изменение", "Доля ДПО в вакансиях",
-                    f"Обеспеченность, {title}",
-                    "С поправкой на охват", "Отличие от типичного"], [42, 18, 24, 16, 22, 30, 24, 24])
+                   ["Территория", "Вид", "ДПО-вакансий за 28 дней", "Место по числу", "Изменение", "Доля ДПО в вакансиях", "Место по доле",
+                    f"Обеспеченность, {title}", "Место по обеспеченности",
+                    "С поправкой на охват", "Место с поправкой", "Отличие от типичного"], [42, 18, 24, 16, 16, 22, 16, 30, 24, 24, 18, 24])
     for kind, rows in (("субъект", data["regions"]), ("федеральный округ", data["districts"])):
         for row in sorted(rows, key=lambda r: r["dpo_28d"], reverse=True):
             change = (row["dpo_28d"] - row["dpo_prev_28d"]) / row["dpo_prev_28d"] if row.get("dpo_prev_28d") else None
-            sheet.append([row["name"], kind, row["dpo_28d"], _share(change), _share(row.get("dpo_share")),
-                          None if row.get("coverage_log2") is None else round(row["coverage_log2"], 2),
-                          None if row.get("adj_log2") is None else round(row["adj_log2"], 2), _significance(row)])
+            sheet.append([row["name"], kind, row["dpo_28d"], row.get("dpo_28d_rank"), _share(change), _share(row.get("dpo_share")),
+                          row.get("dpo_share_rank"), None if row.get("coverage_log2") is None else round(row["coverage_log2"], 2),
+                          row.get("rank_in_section"), None if row.get("adj_log2") is None else round(row["adj_log2"], 2),
+                          row.get("adj_rank"), _significance(row)])
+    sheet.append([])
+    sheet.append(["Первое место у самого высокого значения. Субъекты и округа считаются отдельно, территории без вакансий в счёт не идут."])
     _finish(sheet)

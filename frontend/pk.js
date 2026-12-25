@@ -134,7 +134,6 @@ export const PkTab = {
     }
 
     const csvUrl = (layout, delimiter = 'comma') => `/api/pk/params.csv?layout=${layout}&delimiter=${delimiter}`;
-    const deltaClass = (v) => v === null || v === undefined ? '' : v > 0 ? 'up' : v < 0 ? 'down' : '';
     // В списке остаётся последняя часть заголовка раздела
     const sectionLabel = (s) => {
       const last = String(s.title || '').split(' / ').pop().replace(/^(Раздел\s+)?[\d.]+\s*/, '');
@@ -153,7 +152,7 @@ export const PkTab = {
     onMounted(load);
     onThemeChange(draw);
     return { territory, year, program, data, error, busy, load, flowEl, keyParams, paramGroups, structure, resources, years,
-             query, section, explorer, explorerBusy, search, csvUrl, deltaClass, cellValue, cellText, formatParam, sectionLabel, keyChange,
+             query, section, explorer, explorerBusy, search, csvUrl, cellValue, cellText, formatParam, sectionLabel, keyChange,
              PROGRAMS, STATE_TITLES, PARTS, part, goTo, num, percent, change };
   },
   template: `
@@ -183,7 +182,7 @@ export const PkTab = {
           <div class="kpi-card" v-for="p in keyParams" :key="p.param_code" :title="p.description || ''">
             <div class="kpi-title">{{ p.param_name }}</div>
             <div class="kpi-value">{{ formatParam(p.value, p.unit) }}</div>
-            <div class="kpi-sub" v-if="p.diff !== null"><span class="delta" :class="deltaClass(p.diff)">{{ keyChange(p) }}</span> к {{ data.year - 1 }} году</div>
+            <div class="kpi-sub" v-if="p.diff !== null"><span class="delta">{{ keyChange(p) }}</span> к {{ data.year - 1 }} году</div>
             <div class="kpi-sub muted">{{ p.unit === 'доля' ? 'доля' : p.unit }}</div>
           </div>
         </div>
@@ -231,7 +230,7 @@ export const PkTab = {
                     <td class="num">{{ num(r.value) }}</td>
                     <td class="muted">{{ r.unit }}</td>
                     <td class="num">{{ num(r.per_1000_trained, 1) }}</td>
-                    <td class="num"><span class="delta" :class="deltaClass(r.change)">{{ change(r.change) }}</span></td>
+                    <td class="num nowrap">{{ change(r.change) }}</td>
                   </tr>
                 </template>
               </tbody>

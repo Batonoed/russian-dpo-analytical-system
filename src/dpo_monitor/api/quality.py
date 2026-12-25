@@ -97,15 +97,14 @@ def _db_error(exc: psycopg.Error) -> HTTPException:
     return HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Ошибка базы данных")
 
 
-def suspicion_text(reason: str | None, missing: list[int] | None, version: int | None, share) -> str | None:
-    """Пояснение к подозрению на ошибку правила (meta.rule_suspicions)."""
+def suspicion_text(reason: str | None, missing: list[int] | None, years: str | None, share) -> str | None:
+    """Пояснение к подозрению на ошибку правила (meta.rule_suspicions). years – годы бланка с более полной подписью."""
     if reason == "caption_gap" and missing:
         parts = ", ".join(str(n) for n in missing)
+        form = f"В бланке {years} {'годов' if '–' in str(years) else 'года'} то же соотношение включает"
         if len(missing) == 1:
-            return (f"В редакции бланка №{version} то же соотношение включает слагаемое {parts}, оно есть и в этой "
-                    "редакции. Вероятно, подпись бланка неполная")
-        return (f"В редакции бланка №{version} то же соотношение включает слагаемые {parts}, они есть и в этой "
-                "редакции. Вероятно, подпись бланка неполная")
+            return f"{form} слагаемое {parts}, оно есть и в этом бланке. Вероятно, подпись неполная"
+        return f"{form} слагаемые {parts}, они есть и в этом бланке. Вероятно, подпись неполная"
     if reason == "high_failure" and share is not None:
         return f"Нарушено в {round(float(share) * 100)} % проверок. Вероятно, ошибка правила, а не данных"
     return None
@@ -129,7 +128,7 @@ def list_rules(check_type: str | None = None, origin: str | None = None, user: C
                        q.creates_quarantine, q.is_enabled,
                        r.status as last_status, r.checked_count, r.failed_count, r.measured_value, r.details, r.checked_at,
                        (select count(*) from meta.quarantine z where z.rule_code = q.code and z.status in ('new', 'in_review')) as open_quarantine,
-                       s.reason as suspicion, s.missing as suspicion_missing, s.reference_version as suspicion_version,
+                       s.reason as suspicion, s.missing as suspicion_missing, s.reference_years as suspicion_years,
                        s.failure_share as suspicion_share
                   from meta.quality_rules q
                   left join meta.rule_suspicions s on s.rule_code = q.code
@@ -142,7 +141,7 @@ def list_rules(check_type: str | None = None, origin: str | None = None, user: C
         ).fetchall()
     for rule in rules:
         rule["suspicion_text"] = suspicion_text(rule["suspicion"], rule.pop("suspicion_missing"),
-                                                rule.pop("suspicion_version"), rule.pop("suspicion_share"))
+                                                rule.pop("suspicion_years"), rule.pop("suspicion_share"))
     return rules
 
 
