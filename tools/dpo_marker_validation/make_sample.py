@@ -14,16 +14,17 @@ from pathlib import Path
 
 import psycopg
 from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Alignment, Font
 from openpyxl.worksheet.datavalidation import DataValidation
 from psycopg.rows import dict_row
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import guide  # noqa: E402
 from dpo_monitor import paths  # noqa: E402
 from dpo_monitor.db.embedded import EmbeddedPostgres  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2] / "docs" / "research" / "dpo_marker_validation"
-LABELS = ["ДПО", "Профобучение или допуск", "Нет требования", "Неясно"]
 # Слова, близкие к теме. Вакансия с ними без признака – вероятный пропуск
 NEAR_RE = r"(обучени|курс|сертифик|удостовер|аттестац|допуск|квалификац|свидетельств|аккредит|корочк|переобуч|лицензи|стажировк)"
 
@@ -124,72 +125,41 @@ def main() -> None:
 
 
 def write_workbook(rows: list[dict], path: Path) -> None:
+    """Лист «Разметка» с жёлтыми столбцами для заполнения, листы с инструкцией и примерами."""
     wb = Workbook()
     ws = wb.active
     ws.title = "Разметка"
-    headers = ["№", "Метка", "Комментарий", "Должность", "Сфера деятельности", "Требования к кандидату",
-               "Квалификация", "Обязанности", "Ссылка"]
-    widths = [6, 24, 28, 28, 22, 70, 40, 60, 20]
-    ws.append(headers)
+    columns = [("№", 5), ("Метка", 21), ("Обязательность", 17), ("Комментарий", 22), ("Должность", 28),
+               ("Требования к кандидату", 78), ("Квалификация", 32), ("Обязанности", 60), ("Сфера деятельности", 22), ("Ссылка", 12)]
+    ws.append([name for name, _ in columns])
     for i, r in enumerate(rows, 1):
-        ws.append([i, None, None, clean(r["job_name"], 200), r["specialisation"] or "", clean(r["requirements"]),
-                   clean(r["qualification"], 600), clean(r["duty"]), r["vacancy_url"] or ""])
-    for col, width in enumerate(widths, 1):
+        ws.append([i, None, None, None, clean(r["job_name"], 300), clean(r["requirements"], 6000), clean(r["qualification"], 2000),
+                   clean(r["duty"], 6000), r["specialisation"] or "", None])
+        if r["vacancy_url"]:
+            ws.cell(i + 1, 10).value = "открыть"
+            ws.cell(i + 1, 10).hyperlink = r["vacancy_url"]
+            ws.cell(i + 1, 10).font = Font(color="1F5FBF", underline="single")
+    for col, (_, width) in enumerate(columns, 1):
         ws.column_dimensions[ws.cell(1, col).column_letter].width = width
-    head_fill = PatternFill("solid", fgColor="DDE6F3")
-    label_fill = PatternFill("solid", fgColor="FFF4CC")
     for cell in ws[1]:
-        cell.font = Font(bold=True)
-        cell.fill = head_fill
+        cell.font, cell.fill = guide.BOLD, guide.HEAD
         cell.alignment = Alignment(vertical="center", wrap_text=True)
     for row in ws.iter_rows(min_row=2):
         for cell in row:
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
-        row[1].fill = label_fill
-    ws.freeze_panes = "D2"
-    validation = DataValidation(type="list", formula1='"' + ",".join(LABELS) + '"', allow_blank=True,
-                                showErrorMessage=True, errorTitle="Метка", error="Выберите значение из списка")
-    ws.add_data_validation(validation)
-    validation.add(f"B2:B{len(rows) + 1}")
-
-    guide = wb.create_sheet("Инструкция", 0)
-    text = [
-        ("Задача", "Для каждой вакансии решите, какое обучение работодатель требует от кандидата. Выбирайте метку в столбце "
-                   "«Метка» (жёлтый). Порядок строк случайный, можно остановиться на любой строке."),
-        ("ДПО", "Требуется документ о ДПО или прохождение ДПО как условие работы. Это повышение квалификации (в том числе "
-                "периодическое – медики, педагоги), профессиональная переподготовка (диплом о переподготовке), сертификат "
-                "специалиста или аккредитация медицинского работника. Если переподготовка – один из допустимых вариантов "
-                "образования («высшее или профпереподготовка по…»), это тоже ДПО. Медицинские и фармацевтические должности "
-                "(врач, медсестра, фельдшер, провизор) – «ДПО», даже если аккредитация в тексте не упомянута, потому что она обязательна по закону."),
-        ("Профобучение или допуск", "Требуется документ профессионального обучения или допуск, который не является ДПО. Это "
-                                    "удостоверение рабочей профессии (стропальщик, сварщик, тракторист, водитель погрузчика, "
-                                    "машинист), группа по электробезопасности, аттестация Ростехнадзора или НАКС, обучение по "
-                                    "охране труда, пожарно-технический минимум. «Программы повышения квалификации рабочих» и "
-                                    "«переподготовки рабочих» – это профобучение, а не ДПО."),
-        ("Нет требования", "Ни ДПО, ни профобучения не требуется. Сюда же – когда обучение ПРЕДЛАГАЕТ работодатель "
-                           "(«обучение за счёт компании», «возможность повышения квалификации»), а не требует от кандидата. "
-                           "Водительские права, медицинская книжка, справка о несудимости – это не образование, метка «Нет требования»."),
-        ("Не учитывается", "Уровень основного образования – среднее общее, среднее профессиональное (СПО), высшее – "
-                           "не ДПО и не профобучение. По закону об образовании это отдельный вид (профессиональное "
-                           "образование). Решает только то, что требуется сверх него. Опыт работы и навыки тоже не учитываются."),
-        ("Желательно", "«Приветствуется», «желательно», «будет преимуществом» – считается требованием (работодатель ищет "
-                       "такого кандидата), метка – по виду обучения."),
-        ("Неясно", "Текст не позволяет решить (обрезан, противоречив). Кратко поясните в «Комментарии»."),
-        ("Если подходят две метки", "Выбирайте «ДПО», если среди требований есть хотя бы одно требование ДПО."),
-        ("Важно", "Решайте по тексту вакансии, не угадывая, что нашла система. Её решения в файле намеренно скрыты. "
-                  "Файл sample_key.json не открывайте до окончания разметки."),
-    ]
-    guide.column_dimensions["A"].width = 26
-    guide.column_dimensions["B"].width = 120
-    guide.append(["Проверка признаков «требуется ДПО» и «требуется профобучение». Инструкция по разметке"])
-    guide["A1"].font = Font(bold=True, size=13)
-    for title, body in text:
-        guide.append([title, body])
-    for row in guide.iter_rows(min_row=2):
-        row[0].font = Font(bold=True)
-        for cell in row:
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
-    wb.active = 1
+            cell.alignment, cell.border = guide.WRAP, guide.LINE
+        for cell in row[1:4]:
+            cell.fill = guide.YELLOW
+        lines = max(1 + len(str(cell.value or "")) // max(1, round(width * 1.05)) for cell, (_, width) in zip(row, columns))
+        ws.row_dimensions[row[0].row].height = min(330, 15.5 * lines + 4)
+    ws.freeze_panes = "F2"
+    ws.auto_filter.ref = f"A1:J{len(rows) + 1}"
+    for letter, values in (("B", guide.LABELS), ("C", guide.STRICTNESS)):
+        check = DataValidation(type="list", formula1='"' + ",".join(values) + '"', allow_blank=True, showErrorMessage=True,
+                               errorTitle="Разметка", error="Выберите значение из списка")
+        ws.add_data_validation(check)
+        check.add(f"{letter}2:{letter}{len(rows) + 1}")
+    guide.add_sheets(wb, f'=COUNTA(Разметка!B2:B{len(rows) + 1})&" из {len(rows)}"')
+    wb.active = 0
     wb.save(path)
 
 

@@ -17,6 +17,7 @@ from openpyxl.styles import Alignment, Font
 HERE = Path(__file__).resolve().parents[2] / "docs" / "research" / "dpo_marker_validation"
 STRICT, BROAD_EXTRA, NO, UNCLEAR = "ДПО", "Профобучение или допуск", "Нет требования", "Неясно"
 BOOTSTRAP = 2000
+TWO_SIGNS = {"round2", "round3", "round4"}      # раунды, где в ключе есть оба признака: ДПО и профобучение
 
 
 def load(labeled: Path) -> tuple[list[dict], dict]:
@@ -32,7 +33,20 @@ def load(labeled: Path) -> tuple[list[dict], dict]:
                                       "job": row[col["Должность"]], "requirements": row[col["Требования к кандидату"]],
                                       "qualification": row[col["Квалификация"]], "duty": row[col["Обязанности"]]}
     rows = [dict(r, **labels.get(r["row"], {"label": ""})) for r in key["rows"]]
+    final = decisions(labeled.parent)
+    for r in rows:
+        r["label"] = final.get(r["row"], r["label"])
     return rows, key["strata"]
+
+
+def decisions(folder: Path) -> dict[int, str]:
+    """Итоговые метки спорных вакансий: «Решение», пустое решение означает согласие с меткой по инструкции."""
+    path = folder / "спорные_метки.xlsx"
+    if not path.exists():
+        return {}
+    rows = load_workbook(path, read_only=True)["Спорные метки"].iter_rows(values_only=True)
+    col = {name: i for i, name in enumerate(next(rows))}
+    return {int(r[col["№"]]): (r[col["Решение"]] or r[col["Метка по инструкции"]]).strip() for r in rows if r[col["№"]] is not None}
 
 
 def estimate(rows: list[dict], strata: dict, positive: set[str]) -> dict:
@@ -93,7 +107,7 @@ def marker_precision(rows: list[dict], strata: dict, positive: set[str]) -> dict
 
 def main() -> None:
     labeled = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "sample_for_labeling.xlsx"
-    if json.loads((labeled.parent / "sample_key.json").read_text(encoding="utf-8")).get("round") == "round2":
+    if json.loads((labeled.parent / "sample_key.json").read_text(encoding="utf-8")).get("round") in TWO_SIGNS:
         return main_round2(labeled)
     rows, strata = load(labeled)
     done = [r for r in rows if r["label"]]
@@ -122,12 +136,12 @@ def main() -> None:
             lines.append(f"| {marker} | {value:.0%} | {count} |")
 
     text = "\n".join(lines) + "\n"
-    (HERE / "results.md").write_text(text, encoding="utf-8")
+    (labeled.parent / "results.md").write_text(text, encoding="utf-8")
     print(text)
-    write_errors(done)
+    write_errors(done, labeled.parent)
 
 
-def write_errors(done: list[dict]) -> None:
+def write_errors(done: list[dict], folder: Path) -> None:
     """Ложные срабатывания и пропуски по строгому определению."""
     wb = Workbook()
     for title, cond in (("Ложные срабатывания", lambda r: r["stratum"].startswith("F_") and r["label"] == NO),
@@ -145,7 +159,7 @@ def write_errors(done: list[dict]) -> None:
         for cell in ws[1]:
             cell.font = Font(bold=True)
     del wb["Sheet"]
-    wb.save(HERE / "errors.xlsx")
+    wb.save(folder / "errors.xlsx")
 
 
 # Раунд 2, два признака

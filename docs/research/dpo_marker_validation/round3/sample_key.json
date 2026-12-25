@@ -1,0 +1,1497 @@
+{
+ "round": "round3",
+ "seed": 20261223,
+ "rules_version": "2026-12-23",
+ "marker": "повышение_квалификации",
+ "strata": {
+  "kept": {
+   "population": 8193,
+   "sampled": 110
+  },
+  "removed": {
+   "population": 3331,
+   "sampled": 40
+  }
+ },
+ "rows": [
+  {
+   "row": 1,
+   "vacancy_id": "7dd6d378-c202-11f1-a6ab-f7c7dbb1567d",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 2,
+   "vacancy_id": "844cfc88-2297-11f1-99d5-5f9d65125ca1",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 3,
+   "vacancy_id": "8a14b048-df52-11f1-8f75-1b460638d8af",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 4,
+   "vacancy_id": "3e277e48-cec9-11f1-838f-471136ea1552",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо",
+    "сертификат_специалиста"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 5,
+   "vacancy_id": "e3169b45-22c4-11f1-a92f-e940af7f97ed",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 6,
+   "vacancy_id": "822fadd0-f781-11f0-9d81-6f90a83762a8",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 7,
+   "vacancy_id": "7e865a30-d9b8-11f1-a92b-0daf2d824c6c",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 8,
+   "vacancy_id": "a50afbf8-f1d3-11f1-83e9-8334025f06ef",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 9,
+   "vacancy_id": "ac4ab3f8-c539-11f0-9de4-c1fdc28a2fb6",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 10,
+   "vacancy_id": "315807b8-4f40-11f1-a502-f17e9abd8b94",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 11,
+   "vacancy_id": "e21c1a98-d755-11f0-ac9e-d130ff98d028",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 12,
+   "vacancy_id": "bd24f633-5da1-11f1-86a0-6d7ecfad847a",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "группа_допуска",
+    "профобучение"
+   ]
+  },
+  {
+   "row": 13,
+   "vacancy_id": "ce4acd59-853e-11ef-83a8-e7d0d2cf29b1",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 14,
+   "vacancy_id": "7edf93d8-a077-11f1-ae19-97b17645c340",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 15,
+   "vacancy_id": "5a93a5fb-cc49-11f0-9e6d-7f84843aeb6f",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "группа_допуска",
+    "профобучение"
+   ]
+  },
+  {
+   "row": 16,
+   "vacancy_id": "2a7c9698-e199-11f1-b379-c1bd4d2f8a56",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 17,
+   "vacancy_id": "22758178-dcba-11f1-8196-9d08fa13defb",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 18,
+   "vacancy_id": "01668fa9-3d51-11f1-b209-3596a7dc2b5b",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 19,
+   "vacancy_id": "6ac17e78-6afa-11f1-b7e2-61dd9c2afed4",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 20,
+   "vacancy_id": "b8815940-ef21-11f1-8420-27fff18e700c",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 21,
+   "vacancy_id": "ffa107e8-8bde-11f1-9699-4f4591bc4f3e",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 22,
+   "vacancy_id": "4ea73b88-8b16-11f1-9699-4f4591bc4f3e",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 23,
+   "vacancy_id": "32e29648-d1cc-11f1-b080-61572249df07",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 24,
+   "vacancy_id": "54fb1468-99fa-11f0-844a-efc3bb2eec02",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 25,
+   "vacancy_id": "1ee2198b-370e-11f1-baf9-5bf979b29a8e",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": [
+    "удостоверение"
+   ]
+  },
+  {
+   "row": 26,
+   "vacancy_id": "0e5fc2d8-bede-11f1-9dff-97d306130813",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 27,
+   "vacancy_id": "6c84b168-f235-11f1-b85c-01c9081a8830",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 28,
+   "vacancy_id": "50208e4b-b298-11f1-8f25-050fe90a236a",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 29,
+   "vacancy_id": "03677380-d8f3-11f1-bff3-31a031a194f2",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 30,
+   "vacancy_id": "99406d08-99d7-11f0-a327-abd4f0e64f6f",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 31,
+   "vacancy_id": "e1486ac8-81d6-11f1-a65f-59f30d2f7521",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 32,
+   "vacancy_id": "1d7f489f-d909-11f1-9193-d33a638c5d7c",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 33,
+   "vacancy_id": "75b8275c-c79a-11f1-9dff-97d306130813",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 34,
+   "vacancy_id": "24307f99-6b06-11f1-807f-cb8154c8d06a",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 35,
+   "vacancy_id": "4cc3b1e0-dd7d-11f1-8848-6f99e28577a1",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 36,
+   "vacancy_id": "b76fd636-c253-11f1-aa68-7523fb122f6d",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 37,
+   "vacancy_id": "ef1ca30a-3d52-11f1-be10-294ec114385d",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 38,
+   "vacancy_id": "c5d6bba8-7486-11f1-8cac-592f72d140bc",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 39,
+   "vacancy_id": "ae2cb758-5fed-11f1-8c7d-0f19594344d3",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 40,
+   "vacancy_id": "8f346bb2-b0e6-11f1-b99e-4972ddb33ebb",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 41,
+   "vacancy_id": "e97a0cd8-28f3-11f1-b2ff-2ff13fb3de1f",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 42,
+   "vacancy_id": "76f02b2c-c305-11f1-9dff-97d306130813",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 43,
+   "vacancy_id": "dea49710-1361-11f1-86c2-f745e3d76249",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 44,
+   "vacancy_id": "c713aec9-0022-11f1-8592-4dd9ad6edd88",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 45,
+   "vacancy_id": "0528f3e8-59a2-11f1-a4f6-ad794e718291",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 46,
+   "vacancy_id": "3b9a2908-7b8d-11f1-96a1-71ec6ab38b2c",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 47,
+   "vacancy_id": "b5fd46e9-9dbd-11f0-8bdd-abd4f0e64f6f",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 48,
+   "vacancy_id": "66605f10-e31b-11f1-ba6b-cb0470d6d1ef",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 49,
+   "vacancy_id": "0110bc80-896d-11f0-b5da-bdc82d0d5dcd",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 50,
+   "vacancy_id": "d7e5aae8-1901-11f0-b678-e7d0d2cf29b1",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 51,
+   "vacancy_id": "2d876558-a52f-11f1-8aec-a3ab0dfb7e4e",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 52,
+   "vacancy_id": "8feb9542-9e87-11f0-8bdd-abd4f0e64f6f",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 53,
+   "vacancy_id": "0faa7e01-16fb-11f1-973f-37d17022a317",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 54,
+   "vacancy_id": "5796555c-1172-11f1-a342-f956761ba410",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 55,
+   "vacancy_id": "a3c11108-7f7b-11f1-af90-fdfd96230151",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо",
+    "сертификат_специалиста"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 56,
+   "vacancy_id": "132e7358-6f89-11f1-80bc-f5dd2a282d14",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 57,
+   "vacancy_id": "cfe1794b-21df-11f1-a132-1bfbe2e9d3d5",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 58,
+   "vacancy_id": "022a8ec8-b0c7-11f1-b99e-4972ddb33ebb",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 59,
+   "vacancy_id": "db74e5b8-e72a-11f1-a199-e91de5251cd9",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 60,
+   "vacancy_id": "55cfcad8-b8a2-11f1-b291-e7968767fb9b",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 61,
+   "vacancy_id": "066201a8-b35e-11f1-a132-dd29633cf2e9",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 62,
+   "vacancy_id": "d9541a60-f10a-11f0-ac31-6d1879456f92",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 63,
+   "vacancy_id": "71ab0ef8-00e6-11f1-8592-4dd9ad6edd88",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 64,
+   "vacancy_id": "fbaf7618-b4d5-11f1-ab8c-951de311dd61",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 65,
+   "vacancy_id": "dcae8e78-59a1-11f1-aec1-4103e3ed6448",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 66,
+   "vacancy_id": "c5a1ad98-e342-11f1-ba6b-cb0470d6d1ef",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 67,
+   "vacancy_id": "df5e6fa0-dcdc-11f1-960a-c3c5b7d03fd4",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 68,
+   "vacancy_id": "3f346678-efaf-11f1-b319-2ba29501a437",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 69,
+   "vacancy_id": "d3c47d76-c05c-11f1-9dff-97d306130813",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 70,
+   "vacancy_id": "19afbb68-90ba-11f1-aafb-5b63b8045b4a",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 71,
+   "vacancy_id": "ca6ceb48-6972-11f1-b58e-dd53c9fce633",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 72,
+   "vacancy_id": "2e9ab824-b277-11f1-8e02-af43864721ce",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 73,
+   "vacancy_id": "37ee1968-5fe0-11f1-ae65-05b28ac604d6",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 74,
+   "vacancy_id": "7d9ba280-3a37-11f1-b548-9bd491d9a6cf",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 75,
+   "vacancy_id": "3b2be128-63c3-11f1-b1a3-adad5cc6cbe1",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 76,
+   "vacancy_id": "72bf7d5e-0274-11f1-ad67-3142780bee2f",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 77,
+   "vacancy_id": "0f6c6b55-a26b-11f1-805f-61e527cd6ba8",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 78,
+   "vacancy_id": "7280484f-9c81-11f1-9fec-876800c2b0fe",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 79,
+   "vacancy_id": "45619296-cba9-11f1-999a-2f7506c6dfb2",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 80,
+   "vacancy_id": "804a05ad-e70a-11f1-a199-e91de5251cd9",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 81,
+   "vacancy_id": "e749b268-b658-11f1-85fc-83a545b8b137",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 82,
+   "vacancy_id": "44808018-864a-11f1-ae5d-9f41f4fa76e3",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 83,
+   "vacancy_id": "cb882c18-d90c-11f1-a5aa-ad4e23dcbee6",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 84,
+   "vacancy_id": "fbc42238-8975-11f1-9699-4f4591bc4f3e",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 85,
+   "vacancy_id": "ea2dbd68-e8ca-11f1-8321-03f426ee179e",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 86,
+   "vacancy_id": "0a243376-c61a-11f1-9dff-97d306130813",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 87,
+   "vacancy_id": "fdcdeb44-8f37-11f1-b546-0def9408a49f",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 88,
+   "vacancy_id": "217b49fc-bd74-11f1-aa68-7523fb122f6d",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 89,
+   "vacancy_id": "92cfb2f8-5f25-11f1-9171-c73cd5942599",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 90,
+   "vacancy_id": "0a57e07f-3408-11f1-bc0d-57747d1e0f8d",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 91,
+   "vacancy_id": "c05ff818-c7bc-11f1-9781-753202b4ca83",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "аттестация",
+    "профобучение"
+   ]
+  },
+  {
+   "row": 92,
+   "vacancy_id": "2aba199f-d779-11f1-86de-892107d67c9e",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 93,
+   "vacancy_id": "8d7c4bd8-7d7e-11f0-a566-bdc82d0d5dcd",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 94,
+   "vacancy_id": "167313c8-8642-11f1-ae5d-9f41f4fa76e3",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 95,
+   "vacancy_id": "9991456f-c841-11f1-999a-2f7506c6dfb2",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 96,
+   "vacancy_id": "78d85f40-6c34-11ef-84bf-b905f621e080",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 97,
+   "vacancy_id": "59086498-9166-11f1-b277-2737f6f4cf0b",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 98,
+   "vacancy_id": "2046cfc8-5822-11f1-aec1-4103e3ed6448",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 99,
+   "vacancy_id": "67c15cd8-d8e2-11f1-aa73-f5ba196f9df6",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": [
+    "удостоверение"
+   ]
+  },
+  {
+   "row": 100,
+   "vacancy_id": "664b47e8-f151-11f0-8628-a3cca5294b78",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 101,
+   "vacancy_id": "ad6f763a-7b71-11f1-bfbc-a1d6d860641d",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 102,
+   "vacancy_id": "2928db40-e4ab-11f1-bf7a-5bdb7c0889f1",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 103,
+   "vacancy_id": "07fffff8-f06b-11f0-99a7-8b8e01203e80",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 104,
+   "vacancy_id": "77e389f0-9cf4-11f1-b445-5b66f9cda75c",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 105,
+   "vacancy_id": "ca7aecd8-200e-11f0-9de6-d549be31d974",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 106,
+   "vacancy_id": "97a9cc18-15d9-11f1-929d-45f09e15ba18",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 107,
+   "vacancy_id": "31b5b9f8-9c61-11f1-a6b4-b9457f95c409",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 108,
+   "vacancy_id": "abc1c1a8-8edb-11f1-b546-0def9408a49f",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 109,
+   "vacancy_id": "285895c8-ee29-11f1-a003-75efbbe2ddb4",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 110,
+   "vacancy_id": "0d63fae8-8bdf-11f1-aeca-c9464de5d4ac",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 111,
+   "vacancy_id": "a32ca79e-29b8-11f1-8405-3ba1c717af0f",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 112,
+   "vacancy_id": "e62ef588-6404-11f1-bd45-5b3fedaf23dc",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 113,
+   "vacancy_id": "e795ac38-e15d-11f1-b379-c1bd4d2f8a56",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 114,
+   "vacancy_id": "0efd7758-b015-11f1-b99e-4972ddb33ebb",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": [
+    "удостоверение"
+   ]
+  },
+  {
+   "row": 115,
+   "vacancy_id": "a4881208-016d-11f1-ba5c-d3eaa583f472",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 116,
+   "vacancy_id": "dc30e6a8-a5d7-11f1-b4b9-312b1e80675a",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "группа_допуска",
+    "профобучение"
+   ]
+  },
+  {
+   "row": 117,
+   "vacancy_id": "467d93e8-c3e8-11f1-aa68-7523fb122f6d",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 118,
+   "vacancy_id": "955457e8-f879-11f1-9863-59d33e93b6a5",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 119,
+   "vacancy_id": "f2a26bd8-7a02-11f1-bfbc-a1d6d860641d",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 120,
+   "vacancy_id": "34df7514-c602-11f1-ae33-c1e0bfede95f",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 121,
+   "vacancy_id": "3aaa8638-cb8c-11f1-9781-753202b4ca83",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 122,
+   "vacancy_id": "32293e90-d045-11f0-b8ac-71001667fd17",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 123,
+   "vacancy_id": "95c15188-fa9d-11f1-bdc0-a9f7e5c010a2",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 124,
+   "vacancy_id": "f08dbdf8-fc11-11f0-9ec2-79b519d91d33",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 125,
+   "vacancy_id": "551be688-8c8b-11f0-8c92-bdc82d0d5dcd",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 126,
+   "vacancy_id": "25244a18-bbc6-11f1-9cc9-650e4380c986",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 127,
+   "vacancy_id": "542d1bb0-e241-11f1-8942-f9f7f500401d",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 128,
+   "vacancy_id": "515abce9-6ef5-11f1-a0ef-714ad8f097f6",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 129,
+   "vacancy_id": "52ec8e28-2dd3-11f1-a71f-0dcd003ac4b5",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "сертификат_специалиста"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 130,
+   "vacancy_id": "dc172448-ea0b-11f1-8321-03f426ee179e",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 131,
+   "vacancy_id": "1cb08788-150b-11f0-9414-e7d0d2cf29b1",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 132,
+   "vacancy_id": "10028cb8-6652-11f1-9198-073774f6909c",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 133,
+   "vacancy_id": "d67fada8-7b83-11f1-be4b-5ffb8b1668a9",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 134,
+   "vacancy_id": "f7233a18-7451-11f1-9358-e9926ce46e4e",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 135,
+   "vacancy_id": "1cb968b8-a802-11f1-b4b9-312b1e80675a",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": [
+    "группа_допуска",
+    "профобучение"
+   ]
+  },
+  {
+   "row": 136,
+   "vacancy_id": "0bd5d1f9-aab9-11f1-9f0e-a574101ccb6b",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо"
+   ],
+   "training_markers": [
+    "удостоверение",
+    "группа_допуска"
+   ]
+  },
+  {
+   "row": 137,
+   "vacancy_id": "4d1712b5-2a88-11ed-8d9a-791a818bdadb",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 138,
+   "vacancy_id": "7f1f0338-57fc-11f1-aec1-4103e3ed6448",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 139,
+   "vacancy_id": "a431e6a7-cc5b-11f1-83b1-37322656cbc9",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 140,
+   "vacancy_id": "9c2914f0-e8c7-11f1-945e-6d658c44abd2",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 141,
+   "vacancy_id": "2fa9e1c8-bc89-11f1-9dff-97d306130813",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 142,
+   "vacancy_id": "1f720c35-2757-11ee-b9b5-0d972cff014f",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 143,
+   "vacancy_id": "e2124168-60cf-11f1-8c7d-0f19594344d3",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 144,
+   "vacancy_id": "2535347a-ddbc-11f1-8848-6f99e28577a1",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 145,
+   "vacancy_id": "53525a58-ab52-11f1-9f0e-a574101ccb6b",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "переподготовка",
+    "дпо",
+    "сертификат_специалиста",
+    "медицинская_должность"
+   ],
+   "training_markers": [
+    "профобучение"
+   ]
+  },
+  {
+   "row": 146,
+   "vacancy_id": "ad5d7288-d282-11f1-8f68-17f65f11f6fa",
+   "stratum": "removed",
+   "markers": [],
+   "training_markers": []
+  },
+  {
+   "row": 147,
+   "vacancy_id": "334cb728-b2d1-11f0-b9e7-1da292080fc3",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 148,
+   "vacancy_id": "16c07b58-cbad-11f1-b192-3d046a6f7d61",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "медицинская_должность"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 149,
+   "vacancy_id": "c02a2ce0-f1a6-11f0-8628-a3cca5294b78",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо"
+   ],
+   "training_markers": []
+  },
+  {
+   "row": 150,
+   "vacancy_id": "ffa626d0-dd05-11f1-85a3-474eaeed7395",
+   "stratum": "kept",
+   "markers": [
+    "повышение_квалификации",
+    "дпо"
+   ],
+   "training_markers": []
+  }
+ ]
+}

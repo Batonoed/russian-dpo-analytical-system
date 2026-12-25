@@ -20,6 +20,7 @@ import numpy as np
 from openpyxl import Workbook, load_workbook
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import guide  # noqa: E402
 from evaluate import BROAD_EXTRA, NO, STRICT, UNCLEAR, load, predicted  # noqa: E402
 
 BATCH = 25
@@ -32,9 +33,7 @@ FIELDS = ("Должность", "Сфера деятельности", "Треб
 
 def write_prompts(folder: Path) -> int:
     book = load_workbook(folder / "sample_for_labeling.xlsx", read_only=True)
-    # Последняя строка инструкции – о работе с файлами, модели она не нужна
-    rules = [f"- **{r[0]}.** {r[1]}" for r in book["Инструкция"].iter_rows(min_row=2, max_col=2, values_only=True)
-             if r[0] and r[1] and r[0] not in ("Задача", "Важно")]
+    rules = [f"- **{title}** {text}" for title, text in guide.rules()]
     rows = book["Разметка"].iter_rows(values_only=True)
     col = {name: i for i, name in enumerate(next(rows))}
     items = []

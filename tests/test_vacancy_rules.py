@@ -101,10 +101,23 @@ def test_qualification_depends_on_position(job, dpo, training):
     assert detect_dpo(vacancy) == ["переподготовка"]
 
 
+@pytest.mark.parametrize("text, expected", [
+    ("высшее-педагогическое, высшее и дополнительное профильное", True), ("Наличие дополнительного профильного образования", True),
+    ("дополнительные профильные навыки", False), ("дополнительное профильное оборудование", False),
+])
+def test_additional_profile_education(text, expected):
+    assert ("дпо" in detect_dpo({"job_name": "Заместитель директора", "qualification": text})) is expected
+    # за «Квалификацией» в общем тексте идут «Обязанности»
+    assert ("дпо" in detect_dpo({"job_name": "Заместитель директора", "qualification": text, "duty": "Организация работы"})) is expected
+
+
 @pytest.mark.parametrize("job, expected", [
     ("Врач-терапевт участковый", True), ("Медицинская сестра палатная", True), ("Фельдшер скорой помощи", True),
     ("Провизор", True), ("Ветеринарный врач", False), ("Младшая медицинская сестра по уходу за больными", False),
     ("Санитарка", False), ("Медицинский регистратор", False), ("Инженер", False),
+    # улица в адресе магазина – не должность, врач с тем же адресом остаётся врачом
+    ("Продавец отдела фрукты/овощи в Гипермаркет (Ульяновск, Врача Сурова, 2А)", False),
+    ("Врач-терапевт (Ульяновск, Врача Сурова, 4)", True), ("Помощник врача-эпидемиолога", True),
 ])
 def test_medical_position(job, expected):
     assert ("медицинская_должность" in detect_dpo({"job_name": job, "requirements": "Ответственность"})) is expected
