@@ -3,6 +3,7 @@ python tests/smoke_marts.py http://127.0.0.1:8000
 """
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
@@ -62,7 +63,8 @@ check("доли обучения по РФ в сумме 1", abs(share_sum - 1) 
 print(f"     индекс несоответствия РФ: {ru and ru['mismatch_index']}, ДПО-вакансий в расчёте: {ru and ru['dpo_vacancies_total']}")
 
 rates = table(ana, "mart.key_rate_daily", order_by="day", desc="true", limit=1)
-check("ставка протянута до сегодняшнего дня", rates and rates[0]["day"] >= time.strftime("%Y-%m-%d"), str(rates))
+today = datetime.now(timezone(timedelta(hours=3))).date().isoformat()  # витрины живут по московскому времени
+check("ставка протянута до сегодняшнего дня", rates and rates[0]["day"] >= today, str(rates))
 health = {r["source_code"]: r for r in table(ana, "mart.source_health")}
 check("состояние источников по всем трём", {"cbr_key_rate", "minobr_1pk", "trudvsem_vacancies"} <= set(health))
 check("свежесть данных рассчитана", health["cbr_key_rate"]["hours_since_success"] is not None)

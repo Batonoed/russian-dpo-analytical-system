@@ -650,7 +650,8 @@ begin
         drop table if exists tmp_vac_keys;
         create temp table tmp_vac_keys on commit drop as
         select vacancy_id, employer_inn, territory_code, creation_date, closed_at, duplicate_of, salary_min, salary_max,
-               lower(address) as address, lower(regexp_replace(coalesce(job_name, ''), '\s+', ' ', 'g')) as job_key
+               -- «Врач» и «ВРАЧ» – одна должность. lower() в локали C кириллицу не меняет
+               mart.fold_case(address) as address, mart.fold_case(regexp_replace(coalesce(job_name, ''), '\s+', ' ', 'g')) as job_key
           from core.vacancies
          where employer_inn is not null and territory_code is not null and creation_date is not null;
         analyze tmp_vac_keys;
@@ -691,8 +692,8 @@ begin
     -- Пересчитываются только недавние: у старых вакансий закрытия предшественников уже отмечены
     select params into v_params from meta.quality_rules where code = 'vac_reposts' and is_enabled and v_vac;
     if found then
-        -- Первый расчёт – по всей истории
-        v_cutoff := case when exists (select 1 from core.vacancies where reposted_from is not null)
+        -- Первый расчёт и расчёт после смены правила – по всей истории
+        v_cutoff := case when exists (select 1 from core.vacancies where reposted_from is not null) and not v_params ? 'recheck_all'
                          then v_today - (v_params ->> 'recheck_days')::integer else date '2010-01-01' end;
         -- Вакансии одной должности группируются по датам, иначе у крупных работодателей перебираются миллионы пар.
         -- Из предшественников с одной датой закрытия берётся опубликованный последним, затем с меньшим кодом:
@@ -732,6 +733,7 @@ begin
                round(v_failed::numeric / nullif(v_checked, 0), 6),
                jsonb_build_object('note', 'Переразмещения остаются в витринах, в mart.vacancy_daily считаются отдельно')
           from meta.quality_rules where code = 'vac_reposts';
+        update meta.quality_rules set params = params - 'recheck_all' where code = 'vac_reposts' and params ? 'recheck_all';
     end if;
 
     -- Допустимость значений

@@ -62,7 +62,9 @@ common = {"creation-date": "2026-09-01", "_fetched_at": "2026-09-10T08:00:00Z", 
           "addresses": {"address": [{"location": "Московская область, г. Химки, ул. Ленина, д. 1"}]}}
 rows = [
     dict(common, id="q_dup_1", date_modify="2026-09-01T10:00:00+0300"),
-    dict(common, id="q_dup_2", date_modify="2026-09-05T10:00:00+0300", **{"creation-date": "2026-09-05"}),  # повторная публикация
+    dict(common, id="q_dup_2", date_modify="2026-09-05T10:00:00+0300",                                    # повторная публикация, другой регистр
+         addresses={"address": [{"location": "Московская область, Г. ХИМКИ, ул. Ленина, д. 1"}]},
+         **{"creation-date": "2026-09-05", "job-name": "ПРОДАВЕЦ-КАССИР"}),
     dict(common, id="q_other_shop", date_modify="2026-09-05T10:00:00+0300",
          addresses={"address": [{"location": "Московская область, г. Химки, ул. Мира, д. 7"}]}),           # другой магазин, не повтор
     dict(common, id="q_salary", date_modify="2026-09-05T10:00:00+0300", salary_min=5_000_000, salary_max=6_000_000,

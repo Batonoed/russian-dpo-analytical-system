@@ -27,7 +27,7 @@ APP_SCRIPTS = ("01_create_tables.sql", "04_functions.sql", "05_procedures.sql", 
                "29_failure_blocked.sql", "30_coverage_adjusted.sql",
                "31_coverage_reliability.sql", "32_guest_access.sql",
                "33_guest_market_columns.sql", "34_guest_period.sql", "35_coverage_error.sql",
-               "36_descriptions.sql", "37_anomaly_workdays.sql")
+               "36_descriptions.sql", "37_anomaly_workdays.sql", "38_fold_case_keys.sql")
 REPLACEABLE_SCRIPTS = {"04_functions.sql", "05_procedures.sql", "08_lineage.sql", "10_forecast_models.sql", "15_texts.sql",
                        "21_pk_measures.sql"}
 
