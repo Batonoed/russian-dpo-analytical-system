@@ -186,18 +186,25 @@ def to_stg_row(vacancy: dict, territories: TerritoryIndex) -> tuple[dict | None,
     }, None
 
 
+def collector_files(directory: Path) -> list[Path]:
+    """Готовые файлы сборщика. Части незаконченного сбора лежат в pending, сборщик их допишет и удалит сам."""
+    return sorted(p for p in directory.rglob("*.jsonl.gz") if "pending" not in p.relative_to(directory).parts and p.is_file())
+
+
 class TrudvsemSource(Source):
     code = "trudvsem_vacancies"
     name = "Вакансии «Работы России»"
     description = "Вакансии портала с регионом и требованиями."
     notes = ("Вакансии общероссийского портала с регионом, требованиями и датой публикации. Основной источник "
-             "спроса на обучение. Первый запуск без метки делает полный срез (несколько часов). Периодичность: "
+             "спроса на обучение. Первый запуск без метки делает полный срез (несколько часов). Обновляется "
              "ежедневно. Часть вакансий портал выкладывает с опозданием больше 12 часов.")
     access_method = "api"
     data_format = "json"
     update_frequency = "Ежедневно"
     # Расписания нет, пока работает внешний сборщик, его файлы импортируются автоматически
     default_schedule = None
+    quality_scope = "vacancies"
+    light_marts = False
 
     def run(self, ctx: RunContext) -> None:
         self._reclassify_if_needed(ctx)
@@ -448,7 +455,7 @@ class TrudvsemSource(Source):
     def _import_dir(self, ctx: RunContext, directory: Path) -> None:
         if not directory.is_dir():
             raise RuntimeError(f"Каталог {directory} не найден")
-        files = sorted(p for p in directory.rglob("*.jsonl.gz") if p.is_file())
+        files = collector_files(directory)
         ctx.info(f"Импорт файлов сборщика из {directory}, найдено {len(files)}")
         storage = paths.runtime_root() / "files" / self.code
         storage.mkdir(parents=True, exist_ok=True)
@@ -457,10 +464,9 @@ class TrudvsemSource(Source):
         with connection("etl") as conn:
             imported = {r["url"] for r in conn.execute(
                 "select url from raw.files where source_code = %s and url like 'collector:%%'", (self.code,))}
-        for source_file in files:
-            if f"collector:{source_file.name}" in imported:
-                ctx.info(f"{source_file.name} – уже импортирован, пропуск")
+        found = len(files)
         files = [f for f in files if f"collector:{f.name}" not in imported]
+        ctx.info(f"Новых файлов {len(files)}, импортировано раньше {found - len(files)}")
         if files:
             ctx.progress.begin_files(sum(f.stat().st_size for f in files))
         for source_file in files:
@@ -468,7 +474,7 @@ class TrudvsemSource(Source):
             full = source_file.name.endswith("_full.jsonl.gz")
             part = storage / f"import_{source_file.name}.part"
             records = 0
-            first_fetched = None
+            first_fetched = None  # части полного среза качаются несколько дней, срез считается с самой ранней
             read = 0
             ctx.progress.started()
             try:
@@ -478,7 +484,9 @@ class TrudvsemSource(Source):
                         if not line.strip():
                             continue
                         vacancy = strip_pii(json.loads(line))
-                        first_fetched = first_fetched or vacancy.get("_fetched_at")
+                        fetched = vacancy.get("_fetched_at")
+                        if fetched and (first_fetched is None or fetched < first_fetched):
+                            first_fetched = fetched
                         dst.write((json.dumps(vacancy, ensure_ascii=False) + "\n").encode("utf-8"))
                         records += 1
                         if records % 2000 == 0:

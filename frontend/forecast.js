@@ -1,8 +1,10 @@
 // Вкладка аналитика «Прогноз» и журнал расчётов прогноза для инженера.
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from '/static/vendor/vue.esm-browser.prod.js';
-import { api, formatDateTime } from '/static/api.js';
+import { api, formatDateTime, latest } from '/static/api.js';
 import { Help } from '/static/ui.js';
-import { themeColors, useChart } from '/static/charts.js';
+import { themeColors, useChart, axisDay, axisMonth, change as pct, formatDate } from '/static/charts.js';
+import { initial, writeRoute } from '/static/route.js';
+import { onThemeChange } from '/static/theme.js';
 
 const MODEL_COLORS = { naive: '#a0a7b4', seasonal_naive: '#8a94a6', sarimax: '#1f6feb', sarimax_m: '#1f6feb',
                        gbm: '#d97706', ets: '#2e7d32', blend: '#8e44ad' };
@@ -13,17 +15,12 @@ function fmt(value, digits = 3) {
   if (value === null || value === undefined) return '–';
   return Number(value).toLocaleString('ru-RU', { maximumFractionDigits: digits });
 }
-function pct(value) {
-  if (value === null || value === undefined) return '–';
-  const n = Number(value) * 100;
-  return `${n > 0 ? '+' : ''}${n.toFixed(1)} %`;
-}
 export const ForecastTab = {
   components: { Help },
   setup() {
     const data = ref(null);
-    const target = ref((() => { try { return localStorage.getItem('dpo.forecast.target') || ''; } catch { return ''; } })());
-    const territory = ref('RU');
+    const target = ref(initial('forecast', 'target', 'dpo.forecast.target', ''));
+    const territory = ref(initial('forecast', 'territory', null, 'RU'));
     const shown = ref({});
     const view = ref('forecast');
     const origin = ref('');
@@ -31,15 +28,20 @@ export const ForecastTab = {
     const chartEl = ref(null);
     const render = useChart(chartEl);
 
+    const begin = latest();
     async function load() {
+      const actual = begin();
       error.value = '';
       try {
         const query = new URLSearchParams({ territory: territory.value });
         if (target.value) query.set('target', target.value);
-        data.value = await api('GET', `/api/forecast/latest?${query}`);
+        const answer = await api('GET', `/api/forecast/latest?${query}`);
+        if (!actual()) return;
+        data.value = answer;
         target.value = data.value.target.code;
         try { localStorage.setItem('dpo.forecast.target', target.value); } catch { /* недоступно */ }
         territory.value = data.value.territory || territory.value;
+        writeRoute('forecast', { target: target.value, territory: territory.value });
         if (data.value.run) {
           const models = [...new Set(data.value.forecast.map(f => f.model_code))];
           shown.value = Object.fromEntries(models.map(m => [m, shown.value[m] ?? (m === data.value.selected_model || m === data.value.baseline_model)]));
@@ -48,7 +50,7 @@ export const ForecastTab = {
         }
         await nextTick();
         draw();
-      } catch (e) { error.value = e.message; }
+      } catch (e) { if (actual()) error.value = e.message; }
     }
 
     const skillClass = (row) => {
@@ -64,6 +66,9 @@ export const ForecastTab = {
       return [...list, 'all'];
     });
     const isMonthly = computed(() => data.value?.run?.frequency === 'month');
+    // Ряд с поправкой показан, только если в выбранном периоде есть дни до начала ежедневного сбора
+    const corrected = computed(() => !isMonthly.value && (data.value?.actual || [])
+      .some(a => a.observed !== undefined && Math.abs(a.value - a.observed) > 0.5));
     const horizonTitle = computed(() => isMonthly.value ? `${data.value.run.horizon_days} мес.` : `${data.value.run.horizon_days} дней`);
     // Ошибка выбранной модели и выигрыш против базовой
     const summary = computed(() => {
@@ -91,10 +96,9 @@ export const ForecastTab = {
       const series = [];
       const actual = d.actual.map(a => [a.day, a.value]);
       if (view.value === 'forecast') {
-        const corrected = d.actual.some(a => a.observed !== undefined && Math.abs(a.value - a.observed) > 0.5);
-        series.push({ name: corrected ? 'Факт (восстановленный)' : 'Факт', type: 'line', data: actual, symbol: 'none',
+        series.push({ name: corrected.value ? 'Факт (восстановленный)' : 'Факт', type: 'line', data: actual, symbol: 'none',
           lineStyle: { width: 2, color: c.text }, itemStyle: { color: c.text } });
-        if (corrected) {
+        if (corrected.value) {
           // уровень дня в первом полном срезе, без поправки
           series.push({ name: 'Наблюдалось в срезе', type: 'line', symbol: 'none', data: d.actual.map(a => [a.day, a.observed]),
             lineStyle: { width: 1, type: 'dotted', color: c.muted }, itemStyle: { color: c.muted } });
@@ -136,7 +140,7 @@ export const ForecastTab = {
         legend: { top: 0, type: 'scroll', textStyle: { color: c.text }, pageTextStyle: { color: c.muted },
                   data: series.map(s => s.name).filter(n => n !== 'interval-low') },
         tooltip: { trigger: 'axis', valueFormatter: v => v === undefined || v === null ? '–' : Number(v).toLocaleString('ru-RU', { maximumFractionDigits: isMonthly.value ? 2 : 0 }) },
-        xAxis: { type: 'time', axisLabel: { color: c.muted }, axisLine: { lineStyle: { color: c.border } } },
+        xAxis: { type: 'time', axisLabel: { color: c.muted, formatter: isMonthly.value ? axisMonth : axisDay }, axisLine: { lineStyle: { color: c.border } } },
         yAxis: { type: 'value', name: d.target.unit, nameGap: 14, scale: isMonthly.value, nameTextStyle: { color: c.muted, align: 'left' }, axisLabel: { color: c.muted }, splitLine: { lineStyle: { color: c.border } } },
         markLine: undefined,
         series: series.map((s, i) => i === 0 && view.value === 'backtest' ? { ...s, markLine: { symbol: 'none', label: { formatter: 'точка отсчёта', color: c.muted }, lineStyle: { color: c.muted, type: 'dotted' }, data: [{ xAxis: origin.value }] } } : s),
@@ -145,8 +149,9 @@ export const ForecastTab = {
 
     watch([shown, view, origin], draw, { deep: true });
     onMounted(load);
+    onThemeChange(draw);
     return { data, target, changeTarget, territory, shown, view, origin, origins, error, chartEl, load, metricRows, modelName, skillClass,
-             usedModels, buckets, isMonthly, horizonTitle, summary, fmt, pct, BUCKET_TITLES, formatDateTime, MODEL_COLORS };
+             usedModels, buckets, isMonthly, corrected, horizonTitle, summary, fmt, pct, formatDate, BUCKET_TITLES, formatDateTime, MODEL_COLORS };
   },
   template: `
     <section>
@@ -164,7 +169,7 @@ export const ForecastTab = {
             <option value="forecast">Прогноз на {{ horizonTitle }}</option>
             <option value="backtest">Проверка на истории</option>
           </select></label>
-          <label v-if="view === 'backtest'">Точка отсчёта<select v-model="origin"><option v-for="o in origins" :key="o" :value="o">{{ o }}</option></select></label>
+          <label v-if="view === 'backtest'">Точка отсчёта<select v-model="origin"><option v-for="o in origins" :key="o" :value="o">{{ formatDate(o) }}</option></select></label>
           <label v-for="code in usedModels" :key="code" class="checkbox"><input type="checkbox" v-model="shown[code]">
             <span :style="{ color: MODEL_COLORS[code] }">■</span> {{ modelName(code) }}</label>
         </template>
@@ -199,12 +204,12 @@ export const ForecastTab = {
           </div>
           <div class="kpi-card">
             <div class="kpi-title">Последний факт</div>
-            <div class="kpi-value" style="font-size: 20px">{{ data.run.last_actual_day }}</div>
+            <div class="kpi-value" style="font-size: 20px">{{ formatDate(data.run.last_actual_day) }}</div>
             <div class="kpi-sub muted">рядов в расчёте {{ data.run.series_count }}</div>
           </div>
         </div>
         <div class="card"><div ref="chartEl" class="chart"></div>
-          <p class="hint">Расчёт от {{ formatDateTime(data.run.finished_at) }}.<template v-if="!isMonthly && data.collection_start_day"> Пунктир: наблюдения среза.</template><Help :text="'Источник: ' + data.target.source + ', единица измерения: ' + data.target.unit + '. Интервал построен по относительным ошибкам выбранной модели на проверке. Попадание означает долю прошедших дней внутри интервала прогноза, сделанного до них.' + (!isMonthly && data.collection_start_day ? ' Дни до ' + data.collection_start_day + ' восстановлены по кривой дожития вакансий, потому что в первом полном срезе закрытые вакансии уже отсутствовали.' : '')" /></p>
+          <p class="hint">Расчёт от {{ formatDateTime(data.run.finished_at) }}.<template v-if="corrected"> Пунктиром показаны наблюдения среза.</template><Help :text="'Источник – ' + data.target.source + ', единица измерения – ' + data.target.unit + '. Интервал построен по относительным ошибкам выбранной модели на проверке. Попадание означает долю прошедших дней внутри интервала прогноза, сделанного до них.' + (corrected ? ' Дни до ' + formatDate(data.collection_start_day) + ' восстановлены по кривой дожития вакансий, потому что в первом полном срезе закрытые вакансии уже отсутствовали.' : '')" /></p>
         </div>
         <h3>Качество моделей на проверке ({{ data.run.backtest_origins }} точек отсчёта, горизонт {{ horizonTitle }})</h3>
         <div class="table-wrap">
@@ -272,7 +277,7 @@ export const ForecastRunsCard = {
     onUnmounted(() => clearInterval(timer));
     const running = computed(() => runs.value.some(r => r.status === 'running'));
     const targetName = (code) => targets.value.find(t => t.code === code)?.name || code;
-    return { runs, error, notice, start, running, STATUS, formatDateTime, targets, target, targetName };
+    return { runs, error, notice, start, running, STATUS, formatDateTime, formatDate, targets, target, targetName };
   },
   template: `
     <div class="card">
@@ -292,10 +297,10 @@ export const ForecastRunsCard = {
             <td>{{ r.trigger_type === 'manual' ? 'вручную' + (r.requested_by ? ' (' + r.requested_by + ')' : '') : 'после загрузки №' + r.load_run_id }}</td>
             <td><span class="status" :class="{ 'st-success': r.status === 'success', 'st-failed': r.status === 'failed', 'st-running': r.status === 'running', 'st-partial': r.status === 'insufficient_data' }">{{ STATUS[r.status] }}</span></td>
             <td class="nowrap">{{ formatDateTime(r.started_at) }}</td><td>{{ Math.round(r.duration_sec) }} с</td>
-            <td>{{ r.series_count ?? '–' }}</td><td>{{ r.last_actual_day || '–' }}</td><td>{{ r.selected_model_name || '–' }}</td>
+            <td>{{ r.series_count ?? '–' }}</td><td>{{ formatDate(r.last_actual_day) }}</td><td>{{ r.selected_model_name || '–' }}</td>
             <td class="details">{{ r.message }}</td>
           </tr>
-          <tr v-if="!runs.length"><td colspan="10" class="muted">Расчётов не было</td></tr>
+          <tr v-if="!runs.length"><td colspan="10" class="muted empty">Расчётов не было</td></tr>
         </tbody>
       </table></div>
     </div>`,

@@ -94,7 +94,7 @@ items = admin.get("/api/admin/backups").json()["items"]
 check("перед восстановлением снята страховочная копия",
       any("перед восстановлением" in (item["note"] or "") for item in items), str([i["note"] for i in items]))
 check("восстановление записано в журнал аудита",
-      any(row["action"] == "backup.restored" for row in admin.get("/api/admin/audit", params={"limit": 50}).json()))
+      any(row["action"] == "backup.restored" for row in admin.get("/api/admin/audit", params={"limit": 50}).json()["rows"]))
 
 for item in items:
     if item["name"] == name or "перед восстановлением" in (item["note"] or ""):

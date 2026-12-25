@@ -61,6 +61,7 @@ def current_user(request: Request) -> CurrentUser:
         if not row or row["expires_at"] <= now or not row["is_active"]:
             if row:
                 conn.execute("delete from app.sessions where token_hash = %s", (hashed,))
+                conn.commit()  # иначе ответ с ошибкой откатил бы удаление
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Сессия истекла, войдите снова")
         conn.execute("update app.sessions set last_seen_at = now(), expires_at = %s where token_hash = %s",
                      (now + timedelta(hours=hours), hashed))

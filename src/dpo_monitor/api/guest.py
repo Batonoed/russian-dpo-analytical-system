@@ -11,6 +11,7 @@ from datetime import date
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from dpo_monitor.db.pool import connection
+from dpo_monitor.text import fold_case
 
 router = APIRouter(prefix="/api/guest", tags=["guest"])
 
@@ -39,7 +40,7 @@ def guest_access() -> None:
 
 
 def _words(text: str) -> list[str]:
-    return re.findall(r"[a-zа-я0-9]+", text.lower().replace("ё", "е"))
+    return re.findall(r"[a-zа-я0-9]+", fold_case(text))
 
 
 def _stem(word: str) -> str:

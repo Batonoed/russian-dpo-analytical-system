@@ -1,8 +1,11 @@
 // Просмотр без входа для рядового пользователя, оформление «Ночной атлас»: карта профессии, требования, где учиться, обучение в регионе.
 // Профессия, регион и период хранятся только в памяти страницы. В браузере запоминается лишь выбор светлой или тёмной темы.
-import { ref, reactive, computed, watch, onMounted, nextTick } from '/static/vendor/vue.esm-browser.prod.js';
+import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from '/static/vendor/vue.esm-browser.prod.js';
 import { api, ApiError } from '/static/api.js';
 import { themeColors, axisStyle, useChart, num, percent, formatDate, shortDate } from '/static/charts.js';
+import { theme, toggleTheme } from '/static/theme.js';
+import { SettingsMenu } from '/static/settings.js';
+import { usePinnedHead } from '/static/ui.js';
 import { Help } from '/static/ui.js';
 import { PeriodPicker } from '/static/period.js';
 
@@ -327,25 +330,12 @@ const Training = {
 };
 
 const SECTIONS = [['top', 'Профессия и карта'], ['demand', 'Требования'], ['where', 'Где учиться'], ['training', 'Обучение в регионе']];
-const THEME_KEY = 'guest-theme';
-
-function useTheme() {
-  let saved = null;
-  try { saved = localStorage.getItem(THEME_KEY); } catch { /* хранилище недоступно */ }
-  const theme = ref(saved === 'light' || saved === 'dark' ? saved : matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
-  function toggle() {
-    theme.value = theme.value === 'dark' ? 'light' : 'dark';
-    try { localStorage.setItem(THEME_KEY, theme.value); } catch { /* выбор действует до закрытия страницы */ }
-  }
-  return { theme, toggle };
-}
 
 export const GuestView = {
-  components: { AtlasMap, ProfessionSearch, RegionSelect, PeriodPicker, Demand, Where, Training },
+  components: { AtlasMap, ProfessionSearch, RegionSelect, PeriodPicker, Demand, Where, Training, SettingsMenu },
   emits: ['login'],
   setup(_, { emit }) {
     const choice = reactive({ profession: '', territory: 'RU', from: '', to: '' });
-    const { theme, toggle } = useTheme();
     const info = ref(null);
     const error = ref('');
     const mapError = ref('');
@@ -405,18 +395,25 @@ export const GuestView = {
     watch(() => [choice.profession, choice.territory, choice.from, choice.to], loadProfession);
     watch(() => [choice.profession, choice.from, choice.to], loadMap);
     watch(() => [choice.territory, choice.from, choice.to], loadPopular);
-    return { SECTIONS, METRICS, choice, theme, toggle, info, error, mapError, popular, data, metric, regions, ranked, longest, setPeriod, go, pick, num, rub, percent };
+    // Шапка прозрачна над картой, при прокрутке получает фон
+    const head = ref(null);
+    const scrolled = ref(false);
+    const onScroll = () => { scrolled.value = window.scrollY > 8; };
+    usePinnedHead(head);
+    onMounted(() => window.addEventListener('scroll', onScroll, { passive: true }));
+    onUnmounted(() => window.removeEventListener('scroll', onScroll));
+    return { head, scrolled, SECTIONS, METRICS, choice, theme, toggle: toggleTheme, info, error, mapError, popular, data, metric, regions, ranked, longest, setPeriod, go, pick, num, rub, percent };
   },
   template: `
     <div class="atlas" :data-theme="theme">
-      <div class="atlas-first" id="atlas-top">
-        <header class="atlas-bar"><b class="atlas-brand">ДПО Аналитика</b>
+      <header class="atlas-bar" :class="{ scrolled }" ref="head"><b class="atlas-brand">ДПО Аналитика</b>
           <nav aria-label="Разделы"><button v-for="[id, title] in SECTIONS" :key="id" type="button" @click="go(id)">{{ title }}</button></nav>
           <PeriodPicker v-if="info && info.ready" :from="choice.from" :to="choice.to" :min="info.state.market_from" :max="info.state.market_to" @change="setPeriod" />
           <button type="button" class="atlas-theme" role="switch" :aria-checked="theme === 'dark'" aria-label="Тёмная тема" :title="theme === 'dark' ? 'Включить светлую тему' : 'Включить тёмную тему'" @click="toggle">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1"/></svg>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg><i></i></button>
-          <button type="button" class="atlas-login" @click="$emit('login')">Вход<span> для сотрудников</span></button></header>
+          <SettingsMenu kind="guest" @login="$emit('login')" /></header>
+      <div class="atlas-first" id="atlas-top">
         <AtlasMap v-if="info && info.ready" :regions="regions" :metric="metric" :selected="choice.territory" :theme="theme" @pick="pick" @error="mapError = $event" />
         <div class="atlas-say" aria-live="polite">
           <p v-if="info && !info.ready" class="atlas-lead">Данных о вакансиях пока нет. Зайдите позже.</p>
@@ -424,7 +421,7 @@ export const GuestView = {
             <h1 :style="{ '--len': longest }">{{ choice.profession }}</h1>
             <template v-if="data"><strong>{{ METRICS[metric].big(data.stats) }}</strong>
               <p>{{ METRICS[metric].text }}, {{ data.territory.name }}</p>
-              <p v-if="data.replaced" class="atlas-note">{{ data.asked.name }}: меньше 10 вакансий, поэтому показана {{ data.territory.kind === 'country' ? 'вся Россия' : 'статистика по округу' }}.</p></template>
+              <p v-if="data.replaced" class="atlas-note">Меньше 10 вакансий в регионе {{ data.asked.name }}, поэтому показана {{ data.territory.kind === 'country' ? 'вся Россия' : 'статистика по округу' }}.</p></template>
           </template>
           <p v-if="error" class="error">{{ error }}{{ choice.from ? '. Попробуйте другой период или профессию' : '' }}</p>
           <p v-if="mapError" class="error">{{ mapError }}</p>

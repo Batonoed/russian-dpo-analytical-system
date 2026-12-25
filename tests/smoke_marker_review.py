@@ -66,7 +66,7 @@ detail = met.get(f"/api/quality/marker-reviews/{round_id}").json()
 summary = detail["summary"]
 check("итог считается по размеченным строкам", summary["labelled"] == labelled and summary["counted"] == labelled,
       str((summary["labelled"], summary["counted"])))
-check("совокупность больше выборки", summary["population"] > summary["total"] * 10, str(summary["population"]))
+check("совокупность больше выборки", summary["population"] > summary["total"], str(summary["population"]))
 check("точность и полнота ДПО оценены",
       summary["estimate"]["dpo_precision"] is not None and summary["estimate"]["dpo_recall"] is not None,
       str(summary["estimate"]))

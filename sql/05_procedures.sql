@@ -20,8 +20,10 @@ declare
     v_min_group      integer := 10;   -- вакансий в каждой группе профессии
     v_last_complete  date;
     v_market_from    date;
+    v_last_seen      timestamptz;
 begin
     perform pg_advisory_xact_lock(hashtext('mart.refresh'));
+    perform set_config('work_mem', '64MB', true);  -- до конца транзакции
 
     delete from mart.dim_territory;
     insert into mart.dim_territory (code, name, kind, federal_district_code, federal_district_name)
@@ -39,29 +41,54 @@ begin
        and r.version_id = (select version_id from core.form_submissions order by year desc, version_id desc limit 1);
 
     -- Начало непрерывного наблюдения – дата первого полного среза
-    select ((min(first_seen_at) at time zone 'UTC') + interval '3 hours')::date into v_collection_start from core.vacancies;
+    select ((min(first_seen_at) at time zone 'UTC') + interval '3 hours')::date, max(last_seen_at)
+      into v_collection_start, v_last_seen from core.vacancies;
 
-    -- Новые вакансии по дате публикации. Профобучение считается без вакансий, где требуется и ДПО
+    -- Действующие вакансии читаются один раз, витрины спроса считаются по временной таблице.
+    -- training – профобучение без вакансий, где требуется и ДПО. kind пуст, если субъект не указан
+    drop table if exists tmp_effective;
+    create temp table tmp_effective on commit drop as
+    select v.creation_date, v.territory_code, t.parent_code, t.kind, s.okved_row_no, v.employer_inn, v.requires_dpo,
+           v.requires_training and not v.requires_dpo as training, v.dpo_markers, v.training_markers,
+           coalesce(v.work_places, 1) as work_places, v.reposted_from is not null as reposted,
+           nullif(nullif(v.typical_position, 'Ничего не выбрано'), '') as typical, v.job_name,
+           coalesce((v.salary_min + v.salary_max) / 2.0, v.salary_min, v.salary_max) as salary
+      from core.vacancies_effective v
+      left join core.territories t on t.code = v.territory_code
+      left join core.specialisation_okved s on s.specialisation = v.specialisation
+     where v.creation_date between date '2015-01-01' and v_today;
+    analyze tmp_effective;
+
+    -- Новые вакансии по дате публикации
     delete from mart.vacancy_daily;
     insert into mart.vacancy_daily (day, territory_code, federal_district_code, new_vacancies, new_dpo_vacancies,
                                     new_work_places, new_dpo_work_places, new_training_vacancies, new_reposts, new_dpo_reposts)
-    select v.creation_date, v.territory_code, t.parent_code,
+    select creation_date, territory_code, parent_code,
            count(*),
-           count(*) filter (where v.requires_dpo),
-           coalesce(sum(coalesce(v.work_places, 1)), 0),
-           coalesce(sum(coalesce(v.work_places, 1)) filter (where v.requires_dpo), 0),
-           count(*) filter (where v.requires_training and not v.requires_dpo),
-           count(*) filter (where v.reposted_from is not null),
-           count(*) filter (where v.reposted_from is not null and v.requires_dpo)
-      from core.vacancies_effective v
-      join core.territories t on t.code = v.territory_code
-     where v.creation_date between date '2015-01-01' and v_today
-     group by v.creation_date, v.territory_code, t.parent_code;
+           count(*) filter (where requires_dpo),
+           coalesce(sum(work_places), 0),
+           coalesce(sum(work_places) filter (where requires_dpo), 0),
+           count(*) filter (where training),
+           count(*) filter (where reposted),
+           count(*) filter (where reposted and requires_dpo)
+      from tmp_effective
+     where kind is not null
+     group by creation_date, territory_code, parent_code;
 
     -- День полон, если вакансии получены после 14:00 МСК следующего дня (как в forecast/service.py)
-    select least(((max(last_seen_at) at time zone 'UTC') + interval '3 hours' - interval '14 hours')::date - 1,
-                 (select max(day) from mart.vacancy_daily))
-      into v_last_complete from core.vacancies;
+    v_last_complete := least(((v_last_seen at time zone 'UTC') + interval '3 hours' - interval '14 hours')::date - 1,
+                             (select max(day) from mart.vacancy_daily));
+    v_demand_to := (select max(creation_date) from tmp_effective);
+    v_demand_from := v_demand_to - 364;
+
+    -- Профессия вакансии без типовой должности – её заголовок в общем виде. Каждый заголовок разбирается один раз
+    drop table if exists tmp_professions;
+    create temp table tmp_professions on commit drop as
+    select job_name, mart.profession_name(job_name) as name
+      from (select distinct job_name from tmp_effective
+             where typical is null and job_name is not null
+               and (requires_dpo or training or creation_date >= least(v_demand_from, v_last_complete - 364))) d;
+    analyze tmp_professions;
 
     -- Поправка на смещение выжившего для дней до начала непрерывного наблюдения (core.vacancy_survival)
     update mart.vacancy_daily d
@@ -76,38 +103,32 @@ begin
 
     delete from mart.vacancy_monthly_okved;
     insert into mart.vacancy_monthly_okved (month, territory_code, okved_row_no, vacancies, dpo_vacancies, training_vacancies)
-    select date_trunc('month', v.creation_date)::date, v.territory_code, coalesce(s.okved_row_no, 0),
-           count(*), count(*) filter (where v.requires_dpo), count(*) filter (where v.requires_training and not v.requires_dpo)
-      from core.vacancies_effective v
-      left join core.specialisation_okved s on s.specialisation = v.specialisation
-     where v.territory_code is not null and v.creation_date between date '2015-01-01' and v_today
+    select date_trunc('month', creation_date)::date, territory_code, coalesce(okved_row_no, 0),
+           count(*), count(*) filter (where requires_dpo), count(*) filter (where training)
+      from tmp_effective
+     where territory_code is not null
      group by 1, 2, 3;
 
     -- Спрос по видам требований и профессиям
     delete from mart.demand_requirements;
     insert into mart.demand_requirements (day, territory_code, federal_district_code, feature, requirement, vacancies)
-    select v.creation_date, v.territory_code, t.parent_code, f.feature, f.marker, count(*)
-      from core.vacancies_effective v
-      join core.territories t on t.code = v.territory_code
+    select v.creation_date, v.territory_code, v.parent_code, f.feature, f.marker, count(*)
+      from tmp_effective v
       cross join lateral (
             select 'dpo' as feature, m as marker from unnest(v.dpo_markers) m
              where v.requires_dpo and (m <> 'медицинская_должность' or cardinality(v.dpo_markers) = 1)
             union all
-            select 'training', m from unnest(v.training_markers) m
-             where v.requires_training and not v.requires_dpo) f
-     where v.creation_date between date '2015-01-01' and v_today
+            select 'training', m from unnest(v.training_markers) m where v.training) f
+     where v.kind is not null and (v.requires_dpo or v.training)
      group by 1, 2, 3, 4, 5;
 
     delete from mart.demand_professions;
     insert into mart.demand_professions (day, territory_code, federal_district_code, feature, profession, vacancies)
-    select day, territory_code, federal_district_code, feature, profession, count(*)
-      from (select v.creation_date as day, v.territory_code, t.parent_code as federal_district_code,
-                   case when v.requires_dpo then 'dpo' else 'training' end as feature,
-                   coalesce(nullif(nullif(v.typical_position, 'Ничего не выбрано'), ''), mart.profession_name(v.job_name), 'Не указана') as profession
-              from core.vacancies_effective v
-              join core.territories t on t.code = v.territory_code
-             where (v.requires_dpo or v.requires_training)
-               and v.creation_date between date '2015-01-01' and v_today) x
+    select v.creation_date, v.territory_code, v.parent_code, case when v.requires_dpo then 'dpo' else 'training' end,
+           coalesce(v.typical, n.name, 'Не указана'), count(*)
+      from tmp_effective v
+      left join tmp_professions n on v.typical is null and n.job_name = v.job_name
+     where v.kind is not null and (v.requires_dpo or v.training)
      group by 1, 2, 3, 4, 5;
 
     -- Обучение по разделам ОКВЭД, графа 3 – программы, графа 4 – обучено
@@ -123,8 +144,6 @@ begin
 
     -- Доли обучения (последний год 1-ПК) и спроса (365 дней) по разделам ОКВЭД
     select max(year) into v_training_year from mart.training_okved;
-    select max(creation_date) into v_demand_to from core.vacancies_effective where creation_date <= v_today;
-    v_demand_from := v_demand_to - 364;
 
     delete from mart.alignment_okved;
     delete from mart.alignment_index;
@@ -136,11 +155,11 @@ begin
               from mart.training_okved where year = v_training_year
              group by territory_code, okved_row_no),
         demand_region as (
-            select v.territory_code, s.okved_row_no, count(*) as dpo_vacancies
-              from core.vacancies_effective v join core.specialisation_okved s on s.specialisation = v.specialisation
-             where v.requires_dpo and s.okved_row_no is not null and v.territory_code is not null
-               and v.creation_date between v_demand_from and v_demand_to
-             group by v.territory_code, s.okved_row_no),
+            select territory_code, okved_row_no, count(*) as dpo_vacancies
+              from tmp_effective
+             where requires_dpo and okved_row_no is not null and territory_code is not null
+               and creation_date between v_demand_from and v_demand_to
+             group by territory_code, okved_row_no),
         demand as (
             select territory_code, okved_row_no, dpo_vacancies from demand_region
             union all
@@ -188,10 +207,10 @@ begin
         -- Обеспеченность – обученных на ДПО-вакансию относительно медианы субъектов в разделе ОКВЭД.
         -- Субъекты без данных 1-ПК не участвуют
         with demand as (
-            select v.territory_code, s.okved_row_no, count(*) as d
-              from core.vacancies_effective v join core.specialisation_okved s on s.specialisation = v.specialisation
-             where v.requires_dpo and s.okved_row_no is not null and v.territory_code is not null
-               and v.creation_date between v_demand_from and v_demand_to
+            select territory_code, okved_row_no, count(*) as d
+              from tmp_effective
+             where requires_dpo and okved_row_no is not null and territory_code is not null
+               and creation_date between v_demand_from and v_demand_to
              group by 1, 2),
         training as (
             select territory_code, okved_row_no, sum(trained) as t
@@ -244,11 +263,11 @@ begin
             select territory_code, okved_row_no, min(year) as year_from, max(year) as year_to, count(*) as n, avg(t) as t, avg(v) as v
               from years group by 1, 2 having avg(v) > 0),
         employers as materialized (
-            select v.territory_code, s.okved_row_no, coalesce(v.employer_inn, '') as employer,
-                   count(*) as p, count(*) filter (where v.requires_dpo) as d
-              from core.vacancies_effective v join core.specialisation_okved s on s.specialisation = v.specialisation
-             where s.okved_row_no is not null and v.territory_code is not null
-               and v.creation_date between v_share_from and v_last_complete
+            select territory_code, okved_row_no, coalesce(employer_inn, '') as employer,
+                   count(*) as p, count(*) filter (where requires_dpo) as d
+              from tmp_effective
+             where okved_row_no is not null and territory_code is not null
+               and creation_date between v_share_from and v_last_complete
              group by 1, 2, 3),
         portal as (
             select territory_code, okved_row_no, sum(p) as p, sum(d) as d, count(*) as m from employers group by 1, 2),
@@ -311,9 +330,9 @@ begin
         -- Проверка: доля вакансий с требованием ДПО за год, вместе с вакансиями, восстановленными из среза
         if v_share_days < 364 then
             with portal as (
-                select v.territory_code, s.okved_row_no, count(*) as p, count(*) filter (where v.requires_dpo) as d
-                  from core.vacancies_effective v join core.specialisation_okved s on s.specialisation = v.specialisation
-                 where s.okved_row_no is not null and v.creation_date between v_last_complete - 364 and v_last_complete
+                select territory_code, okved_row_no, count(*) as p, count(*) filter (where requires_dpo) as d
+                  from tmp_effective
+                 where okved_row_no is not null and creation_date between v_last_complete - 364 and v_last_complete
                  group by 1, 2),
             cells as (
                 select a.territory_code, a.okved_row_no, p.d, a.trained_avg / (a.vacant_jobs * p.d / p.p) as q
@@ -329,39 +348,21 @@ begin
         end if;
     end if;
 
-    delete from mart.key_rate_daily;
-    insert into mart.key_rate_daily (day, rate, is_change_day)
-    select d::date, k.rate, coalesce(k.rate is distinct from lag(k.rate) over (order by d), false)
-      from generate_series((select min(rate_date) from core.key_rate), v_today, interval '1 day') d
-      cross join lateral (select rate from core.key_rate where rate_date <= d::date order by rate_date desc limit 1) k;
-
-    delete from mart.labour_monthly;
-    insert into mart.labour_monthly (indicator_code, indicator_name, unit, territory_code, territory_name, kind, period, value)
-    select v.indicator_code, i.name, i.unit, v.territory_code, t.name, t.kind, v.period, v.value
-      from core.labour_values v
-      join core.labour_indicators i on i.code = v.indicator_code
-      join core.territories t on t.code = v.territory_code;
-
     delete from mart.data_status;
     insert into mart.data_status (refreshed_at, vacancies_last_seen_at, vacancies_last_complete_day, training_year,
                                   demand_from, demand_to, collection_start_day, coverage_min_vacancies)
-    select now(), max(last_seen_at), v_last_complete, v_training_year, v_demand_from, v_demand_to, v_collection_start, v_min_cell
-      from core.vacancies;
+    values (now(), v_last_seen, v_last_complete, v_training_year, v_demand_from, v_demand_to, v_collection_start, v_min_cell);
 
     -- Надбавка за ДПО внутри профессии против вакансий без требований обучения.
     -- Зарплата – середина вилки, значения вне 10 тыс. – 1 млн руб. отбрасываются
     delete from mart.salary_premium;
     if v_demand_to is not null then
-        with base as (
-            select v.territory_code, t.parent_code as fd,
-                   coalesce(nullif(nullif(v.typical_position, 'Ничего не выбрано'), ''), mart.profession_name(v.job_name)) as profession,
-                   v.requires_dpo,
-                   coalesce((v.salary_min + v.salary_max) / 2.0, v.salary_min, v.salary_max) as salary
-              from core.vacancies_effective v
-              join core.territories t on t.code = v.territory_code
-             where v.creation_date between v_demand_to - 364 and v_demand_to
-               and not (v.requires_training and not v.requires_dpo)),
-        cleaned as (select * from base where profession is not null and salary between 10000 and 1000000),
+        with cleaned as (
+            select v.territory_code, v.parent_code as fd, coalesce(v.typical, n.name) as profession, v.requires_dpo, v.salary
+              from tmp_effective v
+              left join tmp_professions n on v.typical is null and n.job_name = v.job_name
+             where v.kind is not null and v.creation_date between v_demand_from and v_demand_to and not v.training
+               and v.salary between 10000 and 1000000 and coalesce(v.typical, n.name) is not null),
         agg as (
             select case when grouping(territory_code) = 0 then territory_code
                         when grouping(fd) = 0 then fd else 'RU' end as territory_code,
@@ -381,19 +382,23 @@ begin
          where territory_code is not null and n_dpo >= v_min_group and n_base >= v_min_group and med_base > 0;
     end if;
 
-    -- Аномалии спроса – факт вне интервала самого позднего прогноза, для которого день был будущим
+    -- Аномалии спроса – факт вне интервала самого позднего прогноза, для которого день был будущим.
+    -- Выходные отмечены: в сигналы они не попадают, вакансий почти нет и отклонение в несколько штук ничего не значит
     delete from mart.demand_anomalies;
     if v_last_complete is not null then
         with days as (
-            select day, territory_code, federal_district_code, new_dpo_vacancies as actual
-              from mart.vacancy_daily where day between v_last_complete - 89 and v_last_complete),
+            select d.day, d.territory_code, d.federal_district_code, d.new_dpo_vacancies as actual,
+                   coalesce(c.is_workday, extract(isodow from d.day) < 6) as is_workday
+              from mart.vacancy_daily d
+              left join core.calendar_days c on c.day = d.day
+             where d.day between v_last_complete - 89 and v_last_complete),
         actual as (
-            select day, territory_code, federal_district_code, actual from days
+            select day, territory_code, federal_district_code, actual, is_workday from days
             union all
-            select day, federal_district_code, null, sum(actual) from days
+            select day, federal_district_code, null, sum(actual), bool_and(is_workday) from days
              where federal_district_code is not null group by 1, 2
             union all
-            select day, 'RU', null, sum(actual) from days group by 1),
+            select day, 'RU', null, sum(actual), bool_and(is_workday) from days group by 1),
         picked as (
             select distinct on (v.territory_code, v.day)
                    v.territory_code, v.day, v.yhat, v.yhat_lower, v.yhat_upper, v.forecast_run_id
@@ -403,12 +408,12 @@ begin
                and v.day between v_last_complete - 89 and v_last_complete and r.last_actual_day < v.day
              order by v.territory_code, v.day, r.last_actual_day desc, r.id desc)
         insert into mart.demand_anomalies (day, territory_code, federal_district_code, actual, yhat, yhat_lower,
-                                           yhat_upper, deviation, direction, forecast_run_id)
+                                           yhat_upper, deviation, direction, forecast_run_id, is_workday)
         select a.day, a.territory_code, a.federal_district_code, a.actual, p.yhat, p.yhat_lower, p.yhat_upper,
                case when p.yhat > 0 then round(((a.actual - p.yhat) / p.yhat)::numeric, 4) end,
                case when p.yhat_upper is not null and a.actual > p.yhat_upper then 'above'
                     when p.yhat_lower is not null and a.actual < p.yhat_lower then 'below' end,
-               p.forecast_run_id
+               p.forecast_run_id, a.is_workday
           from actual a
           join picked p on p.territory_code = a.territory_code and p.day = a.day;
     end if;
@@ -419,28 +424,16 @@ begin
     if v_last_complete is not null then
         v_market_from := greatest(v_last_complete - 364, least(v_collection_start, v_last_complete - 27));
         update mart.data_status set market_from = v_market_from, market_to = v_last_complete;
-        with vac as materialized (
-            select v.territory_code, t.parent_code, v.creation_date, v.requires_dpo,
-                   v.requires_training and not v.requires_dpo as training,
-                   nullif(nullif(v.typical_position, 'Ничего не выбрано'), '') as typical, v.job_name,
-                   coalesce((v.salary_min + v.salary_max) / 2.0, v.salary_min, v.salary_max) as salary,
-                   v.dpo_markers, v.training_markers
-              from core.vacancies_effective v
-              join core.territories t on t.code = v.territory_code and t.kind = 'region'
-             where v.creation_date between v_market_from and v_last_complete),
-        -- Название приводится к общему виду один раз для всех вакансий с ним
-        names as materialized (
-            select job_name, mart.profession_name(job_name) as name
-              from (select distinct job_name from vac where typical is null) d)
         insert into mart.profession_facts (territory_code, district_code, profession, creation_date, requires_dpo, training, salary, markers)
         select v.territory_code, v.parent_code, coalesce(v.typical, n.name), v.creation_date, v.requires_dpo, v.training,
                case when v.salary between 10000 and 1000000 then v.salary end,
                coalesce(case when v.requires_dpo and cardinality(v.dpo_markers) > 1 then array_remove(v.dpo_markers, 'медицинская_должность')
                              when v.requires_dpo then v.dpo_markers
                              when v.training then v.training_markers end, '{}')
-          from vac v
-          left join names n on v.typical is null and n.job_name = v.job_name
-         where coalesce(v.typical, n.name) is not null;
+          from tmp_effective v
+          left join tmp_professions n on v.typical is null and n.job_name = v.job_name
+         where v.kind = 'region' and v.creation_date between v_market_from and v_last_complete
+           and coalesce(v.typical, n.name) is not null;
 
         insert into mart.profession_market (territory_code, profession, vacancies, required, dpo, training, salary_vacancies,
                                             salary_min, salary_p25, salary_median, salary_p75, salary_max,
@@ -465,6 +458,38 @@ begin
     -- Витрины 1-ПК пересчитываются, только если изменились исходные данные
     call mart.refresh_pk();
 
+    call mart.refresh_reference();
+
+    insert into meta.mart_refreshes (started_at, finished_at, duration_ms)
+    values (v_started, clock_timestamp(), (extract(epoch from (clock_timestamp() - v_started)) * 1000)::integer);
+end;
+$$;
+
+revoke all on procedure mart.refresh_all() from public;
+
+-- Лёгкие витрины: ставка, рынок труда, источники, итоги проверок. Их хватает после загрузки, которая не изменила
+-- ни вакансии, ни своды 1-ПК
+create or replace procedure mart.refresh_reference()
+language plpgsql
+as $$
+declare
+    v_today date := ((now() at time zone 'UTC') + interval '3 hours')::date;
+begin
+    perform pg_advisory_xact_lock(hashtext('mart.refresh'));
+
+    delete from mart.key_rate_daily;
+    insert into mart.key_rate_daily (day, rate, is_change_day)
+    select d::date, k.rate, coalesce(k.rate is distinct from lag(k.rate) over (order by d), false)
+      from generate_series((select min(rate_date) from core.key_rate), v_today, interval '1 day') d
+      cross join lateral (select rate from core.key_rate where rate_date <= d::date order by rate_date desc limit 1) k;
+
+    delete from mart.labour_monthly;
+    insert into mart.labour_monthly (indicator_code, indicator_name, unit, territory_code, territory_name, kind, period, value)
+    select v.indicator_code, i.name, i.unit, v.territory_code, t.name, t.kind, v.period, v.value
+      from core.labour_values v
+      join core.labour_indicators i on i.code = v.indicator_code
+      join core.territories t on t.code = v.territory_code;
+
     call mart.refresh_ops();
 
     delete from mart.quality_summary;
@@ -474,14 +499,12 @@ begin
            round(r.failed_count::numeric / nullif(r.checked_count, 0), 6), r.checked_at,
            (select count(*) from meta.quarantine z where z.rule_code = q.code and z.status in ('new', 'in_review'))
       from meta.quality_rules q
-      join lateral (select * from meta.quality_results x where x.rule_code = q.code order by x.checked_at desc, x.id desc limit 1) r on true;
-
-    insert into meta.mart_refreshes (started_at, finished_at, duration_ms)
-    values (v_started, clock_timestamp(), (extract(epoch from (clock_timestamp() - v_started)) * 1000)::integer);
+      join lateral (select * from meta.quality_results x where x.rule_code = q.code order by x.checked_at desc, x.id desc limit 1) r on true
+     where q.is_enabled;  -- последний итог отключённого правила уже не действует
 end;
 $$;
 
-revoke all on procedure mart.refresh_all() from public;
+revoke all on procedure mart.refresh_reference() from public;
 
 -- Операционные витрины. Пересчитываются и после неуспешной загрузки, чтобы сбой был виден сразу
 create or replace procedure mart.refresh_ops()
@@ -515,7 +538,10 @@ begin
                    sum(records_received) as received, sum(records_rejected) as rejected,
                    avg(extract(epoch from (finished_at - started_at))) filter (where status in ('success', 'partial')) as avg_duration
               from meta.load_runs r
-             where r.source_code = s.code and r.queued_at >= now() - interval '30 days') m on true;
+             -- Те же 30 дней по Москве, что в загрузках по дням, иначе у источника записей больше, чем у всех вместе
+             where r.source_code = s.code
+               and ((r.queued_at at time zone 'UTC') + interval '3 hours')::date
+                   > ((now() at time zone 'UTC') + interval '3 hours')::date - 30) m on true;
 
     delete from mart.load_runs_daily;
     insert into mart.load_runs_daily (day, source_code, runs, failed, cancelled, received, rejected, total_duration_sec)
@@ -523,7 +549,8 @@ begin
     select ((queued_at at time zone 'UTC') + interval '3 hours')::date, source_code, count(*),
            count(*) filter (where status = 'failed'), count(*) filter (where status = 'cancelled'),
            sum(records_received), sum(records_rejected),
-           coalesce(sum(extract(epoch from (finished_at - started_at))), 0)
+           -- Без отменённых: если компьютер спал во время загрузки, до отмены проходят сутки
+           coalesce(sum(extract(epoch from (finished_at - started_at))) filter (where status <> 'cancelled'), 0)
       from meta.load_runs
      where status not in ('queued', 'running')
      group by 1, 2;
@@ -553,7 +580,13 @@ declare
     v_new      integer;
     v_resolved integer;
     r          record;
+    -- Область проверок задаёт загрузка: vacancies, pk, light или all. Актуальность, ставка и рынок труда проверяются всегда,
+    -- итоги остальных правил остаются от прошлой проверки, их данные не менялись
+    v_scope    text := coalesce(nullif(current_setting('dpo.quality_scope', true), ''), 'all');
+    v_vac      boolean := v_scope in ('all', 'vacancies');
+    v_pk       boolean := v_scope in ('all', 'pk');
 begin
+    perform set_config('work_mem', '64MB', true);  -- до конца транзакции
     insert into meta.quality_runs (load_run_id, started_by) values (p_load_run_id, p_user_id) returning id into v_run;
 
     create temp table if not exists tmp_q_viol (
@@ -562,7 +595,7 @@ begin
     truncate tmp_q_viol;
 
     -- Полнота
-    if exists (select 1 from meta.quality_rules where code = 'vac_region_missing' and is_enabled) then
+    if exists (select 1 from meta.quality_rules where code = 'vac_region_missing' and is_enabled and v_vac) then
         insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem)
         select 'vac_region_missing', 'core.vacancies', jsonb_build_object('vacancy_id', v.vacancy_id),
                jsonb_build_object('vacancy_id', v.vacancy_id, 'job_name', v.job_name, 'employer_name', v.employer_name,
@@ -578,7 +611,7 @@ begin
           from meta.quality_rules where code = 'vac_region_missing';
     end if;
 
-    if exists (select 1 from meta.quality_rules where code = 'vac_creation_date_missing' and is_enabled) then
+    if exists (select 1 from meta.quality_rules where code = 'vac_creation_date_missing' and is_enabled and v_vac) then
         insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem)
         select 'vac_creation_date_missing', 'core.vacancies', jsonb_build_object('vacancy_id', vacancy_id),
                jsonb_build_object('vacancy_id', vacancy_id, 'job_name', job_name, 'territory_code', territory_code, 'vacancy_url', vacancy_url),
@@ -609,26 +642,42 @@ begin
         end if;
     end if;
 
-    -- Уникальность, повторные публикации
-    select params into v_params from meta.quality_rules where code = 'vac_duplicates' and is_enabled;
-    if found then
+    -- Уникальность, повторные публикации. Записываются только изменившиеся строки: полная перезапись занимала
+    -- большую часть проверки и раздувала таблицу
+    if exists (select 1 from meta.quality_rules where code in ('vac_duplicates', 'vac_reposts') and is_enabled and v_vac) then
         -- Ждём окончания записи вакансий, иначе встречное обновление тех же строк даёт взаимную блокировку
         lock table core.vacancies in share row exclusive mode;
-        update core.vacancies set duplicate_of = null where duplicate_of is not null;
-        with ordered as (
-            select vacancy_id, creation_date,
-                   first_value(vacancy_id) over w as first_id,
-                   first_value(creation_date) over w as first_date
-              from core.vacancies
-             where employer_inn is not null and address is not null and creation_date is not null and territory_code is not null
-            window w as (partition by employer_inn, lower(regexp_replace(coalesce(job_name, ''), '\s+', ' ', 'g')),
-                                      territory_code, salary_min, salary_max, lower(address)
-                         order by creation_date, vacancy_id))
-        update core.vacancies v set duplicate_of = o.first_id
-          from ordered o
-         where o.vacancy_id = v.vacancy_id and o.first_id <> o.vacancy_id
-           and o.creation_date - o.first_date <= (v_params ->> 'window_days')::integer;
+        drop table if exists tmp_vac_keys;
+        create temp table tmp_vac_keys on commit drop as
+        select vacancy_id, employer_inn, territory_code, creation_date, closed_at, duplicate_of, salary_min, salary_max,
+               lower(address) as address, lower(regexp_replace(coalesce(job_name, ''), '\s+', ' ', 'g')) as job_key
+          from core.vacancies
+         where employer_inn is not null and territory_code is not null and creation_date is not null;
+        analyze tmp_vac_keys;
+    end if;
+
+    select params into v_params from meta.quality_rules where code = 'vac_duplicates' and is_enabled and v_vac;
+    if found then
+        drop table if exists tmp_vac_duplicates;
+        create temp table tmp_vac_duplicates on commit drop as
+        select vacancy_id, first_id
+          from (select vacancy_id, creation_date, first_value(vacancy_id) over w as first_id, first_value(creation_date) over w as first_date
+                  from tmp_vac_keys where address is not null
+                window w as (partition by employer_inn, job_key, territory_code, salary_min, salary_max, address
+                             order by creation_date, vacancy_id)) o
+         where first_id <> vacancy_id and creation_date - first_date <= (v_params ->> 'window_days')::integer;
         get diagnostics v_failed = row_count;
+        analyze tmp_vac_duplicates;
+        update core.vacancies v set duplicate_of = c.first_id
+          from (select x.vacancy_id, d.first_id
+                  from core.vacancies x left join tmp_vac_duplicates d on d.vacancy_id = x.vacancy_id
+                 where x.duplicate_of is distinct from d.first_id) c
+         where c.vacancy_id = v.vacancy_id;
+        update tmp_vac_keys k set duplicate_of = c.first_id
+          from (select x.vacancy_id, d.first_id
+                  from tmp_vac_keys x left join tmp_vac_duplicates d on d.vacancy_id = x.vacancy_id
+                 where x.duplicate_of is distinct from d.first_id) c
+         where c.vacancy_id = k.vacancy_id;
         select count(*) into v_checked from core.vacancies where employer_inn is not null and address is not null;
         insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, measured_value, details)
         select v_run, code, meta.quality_status(v_failed, severity), v_checked, v_failed,
@@ -640,28 +689,42 @@ begin
 
     -- Переразмещение – вакансия заменила закрытую вакансию того же работодателя на ту же должность в том же субъекте.
     -- Пересчитываются только недавние: у старых вакансий закрытия предшественников уже отмечены
-    select params into v_params from meta.quality_rules where code = 'vac_reposts' and is_enabled;
+    select params into v_params from meta.quality_rules where code = 'vac_reposts' and is_enabled and v_vac;
     if found then
         -- Первый расчёт – по всей истории
         v_cutoff := case when exists (select 1 from core.vacancies where reposted_from is not null)
                          then v_today - (v_params ->> 'recheck_days')::integer else date '2010-01-01' end;
-        update core.vacancies set reposted_from = null
-         where reposted_from is not null and creation_date >= v_cutoff;
-        with keyed as (
-            select vacancy_id, employer_inn, territory_code, creation_date, closed_at, duplicate_of,
-                   lower(regexp_replace(coalesce(job_name, ''), '\s+', ' ', 'g')) as job_key
-              from core.vacancies
-             where employer_inn is not null and territory_code is not null and creation_date is not null),
+        -- Вакансии одной должности группируются по датам, иначе у крупных работодателей перебираются миллионы пар.
+        -- Из предшественников с одной датой закрытия берётся опубликованный последним, затем с меньшим кодом:
+        -- выбор не зависит от порядка строк, и повторная проверка ничего не переписывает
+        drop table if exists tmp_vac_reposts;
+        create temp table tmp_vac_reposts on commit drop as
+        with previous as (
+            select employer_inn, territory_code, job_key, closed_at, creation_date, min(vacancy_id) as vacancy_id
+              from tmp_vac_keys where closed_at is not null group by 1, 2, 3, 4, 5),
+        fresh as (
+            select distinct employer_inn, territory_code, job_key, creation_date
+              from tmp_vac_keys where creation_date >= v_cutoff and duplicate_of is null),
         pairs as (
-            select distinct on (v.vacancy_id) v.vacancy_id, p.vacancy_id as prev_id
-              from keyed v join keyed p using (employer_inn, territory_code, job_key)
-             where v.creation_date >= v_cutoff
-               and v.duplicate_of is null and p.vacancy_id <> v.vacancy_id
-               and p.closed_at is not null and p.creation_date < v.creation_date
-               and p.closed_at between v.creation_date - (v_params ->> 'closed_before_days')::integer
-                                   and v.creation_date + (v_params ->> 'closed_after_days')::integer
-             order by v.vacancy_id, p.closed_at desc)
-        update core.vacancies v set reposted_from = p.prev_id from pairs p where p.vacancy_id = v.vacancy_id;
+            select distinct on (f.employer_inn, f.territory_code, f.job_key, f.creation_date)
+                   f.employer_inn, f.territory_code, f.job_key, f.creation_date, p.vacancy_id as prev_id
+              from fresh f
+              join previous p on p.employer_inn = f.employer_inn and p.territory_code = f.territory_code and p.job_key = f.job_key
+             where p.creation_date < f.creation_date
+               and p.closed_at between f.creation_date - (v_params ->> 'closed_before_days')::integer
+                                   and f.creation_date + (v_params ->> 'closed_after_days')::integer
+             order by f.employer_inn, f.territory_code, f.job_key, f.creation_date, p.closed_at desc, p.creation_date desc, p.vacancy_id)
+        select k.vacancy_id, p.prev_id
+          from tmp_vac_keys k
+          join pairs p on p.employer_inn = k.employer_inn and p.territory_code = k.territory_code and p.job_key = k.job_key
+                      and p.creation_date = k.creation_date
+         where k.duplicate_of is null;
+        analyze tmp_vac_reposts;
+        update core.vacancies v set reposted_from = c.prev_id
+          from (select x.vacancy_id, n.prev_id
+                  from core.vacancies x left join tmp_vac_reposts n on n.vacancy_id = x.vacancy_id
+                 where x.creation_date >= v_cutoff and x.reposted_from is distinct from n.prev_id) c
+         where c.vacancy_id = v.vacancy_id;
         select count(*), count(reposted_from) into v_checked, v_failed
           from core.vacancies where employer_inn is not null and duplicate_of is null;
         insert into meta.quality_results (quality_run_id, rule_code, status, checked_count, failed_count, measured_value, details)
@@ -672,7 +735,7 @@ begin
     end if;
 
     -- Допустимость значений
-    if exists (select 1 from meta.quality_rules where code = 'vac_creation_date_valid' and is_enabled) then
+    if exists (select 1 from meta.quality_rules where code = 'vac_creation_date_valid' and is_enabled and v_vac) then
         insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem)
         select 'vac_creation_date_valid', 'core.vacancies', jsonb_build_object('vacancy_id', vacancy_id),
                jsonb_build_object('vacancy_id', vacancy_id, 'job_name', job_name, 'creation_date', creation_date, 'vacancy_url', vacancy_url),
@@ -685,7 +748,7 @@ begin
           from meta.quality_rules where code = 'vac_creation_date_valid';
     end if;
 
-    select params into v_params from meta.quality_rules where code = 'vac_source_type_valid' and is_enabled;
+    select params into v_params from meta.quality_rules where code = 'vac_source_type_valid' and is_enabled and v_vac;
     if found then
         select count(*), count(*) filter (where source_type is null or not (source_type = any (array(select jsonb_array_elements_text(v_params -> 'allowed')))))
           into v_checked, v_failed from core.vacancies;
@@ -717,7 +780,7 @@ begin
     end if;
 
     -- Диапазоны
-    select params into v_params from meta.quality_rules where code = 'vac_salary_range' and is_enabled;
+    select params into v_params from meta.quality_rules where code = 'vac_salary_range' and is_enabled and v_vac;
     if found then
         insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem)
         select 'vac_salary_range', 'core.vacancies', jsonb_build_object('vacancy_id', vacancy_id),
@@ -733,7 +796,7 @@ begin
           from meta.quality_rules where code = 'vac_salary_range';
     end if;
 
-    select params into v_params from meta.quality_rules where code = 'vac_work_places_range' and is_enabled;
+    select params into v_params from meta.quality_rules where code = 'vac_work_places_range' and is_enabled and v_vac;
     if found then
         insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem)
         select 'vac_work_places_range', 'core.vacancies', jsonb_build_object('vacancy_id', vacancy_id),
@@ -779,7 +842,7 @@ begin
     end if;
 
     -- Ссылочная целостность
-    if exists (select 1 from meta.quality_rules where code = 'vac_region_reference' and is_enabled) then
+    if exists (select 1 from meta.quality_rules where code = 'vac_region_reference' and is_enabled and v_vac) then
         insert into tmp_q_viol (rule_code, object_table, record_key, snapshot, problem)
         select 'vac_region_reference', 'core.vacancies', jsonb_build_object('vacancy_id', v.vacancy_id),
                jsonb_build_object('vacancy_id', v.vacancy_id, 'job_name', v.job_name, 'region_code', s.region_code_raw,
@@ -795,7 +858,7 @@ begin
           from meta.quality_rules where code = 'vac_region_reference';
     end if;
 
-    if exists (select 1 from meta.quality_rules where code = 'vac_specialisation_reference' and is_enabled) then
+    if exists (select 1 from meta.quality_rules where code = 'vac_specialisation_reference' and is_enabled and v_vac) then
         select count(*) filter (where v.specialisation is not null),
                count(*) filter (where v.specialisation is not null and m.specialisation is null)
           into v_checked, v_failed
@@ -834,7 +897,7 @@ begin
     -- показатели (средний год, код) не сравниваются. Агрегат проверяется, только если за год загружены
     -- и его свод, и своды частей (2014–2017 – только РФ)
     if exists (select 1 from meta.quality_rules
-                where code in ('pk_regions_sum_ru', 'pk_districts_sum_ru', 'pk_regions_sum_district') and is_enabled) then
+                where code in ('pk_regions_sum_ru', 'pk_districts_sum_ru', 'pk_regions_sum_district') and is_enabled and v_pk) then
         create temp table if not exists tmp_pk_level (
             rule_code text, year integer, agg_code text, section_code text, row_no integer, col_no integer,
             agg_value numeric, parts_value numeric
@@ -921,7 +984,7 @@ begin
            exists (select 1 from core.form_cells c
                     where c.version_id = (q.params ->> 'version_id')::bigint and not c.is_input) as registry
       from meta.quality_rules q
-     where q.check_type = 'control_ratio' and q.origin = 'form_caption' and q.is_enabled;
+     where q.check_type = 'control_ratio' and q.origin = 'form_caption' and q.is_enabled and v_pk;
 
     drop table if exists tmp_cr_pos;
     create temp table tmp_cr_pos on commit drop as

@@ -1,7 +1,8 @@
 // Вкладки методиста. Проверки качества, карантин, версии бланка 1-ПК.
 import { ref, reactive, computed, onMounted } from '/static/vendor/vue.esm-browser.prod.js';
 import { api, formatDateTime } from '/static/api.js';
-import { Help } from '/static/ui.js';
+import { decimal, formatDate, hours, percent, plural } from '/static/charts.js';
+import { Help, Drawer, ask } from '/static/ui.js';
 
 export const CHECK_TYPES = {
   completeness: 'Полнота', uniqueness: 'Уникальность', validity: 'Допустимость значений', type: 'Соответствие типов',
@@ -28,9 +29,51 @@ function num(value) {
   return Number.isFinite(n) ? n.toLocaleString('ru-RU', { maximumFractionDigits: 4 }) : String(value);
 }
 
+// Значение проверки с единицей измерения. Смысл числа задан правилом
+const SHARE_RULES = ['vac_region_missing', 'vac_creation_date_missing', 'vac_duplicates', 'vac_reposts', 'load_type_conformity'];
+function measured(code, value) {
+  if (value === null || value === undefined) return '–';
+  if (SHARE_RULES.includes(code)) return percent(value, 2);
+  if (code === 'fresh_1pk') return `${Number(value)} год`;
+  if (code.startsWith('fresh_')) return `${hours(value)} назад`;
+  if (code === 'pk_regions_complete') return `${num(value)} субъектов`;
+  if (code === 'key_rate_range') return `${num(value)} %`;
+  return num(value);
+}
+// Название правила с годами бланка: у разных редакций формы № 1-ПК названия соотношений совпадают
+const ruleTitle = (name, years) => (years ? `${name}, бланк ${years}` : name);
+// Подробности проверки словами. Служебные поля без подписи не показываются
+const DETAILS = { note: 'Пояснение', not_compared: 'Не сравнивались, нет ИНН или адреса', year: 'Год свода', loaded_regions: 'Загружено сводов субъектов',
+                  blank_as_zero: 'Пустых полей принято за ноль', unmapped: 'Нет в справочнике', unexpected: 'Неожиданные значения',
+                  rejected_share_by_source: 'Доля отклонённых записей по источникам', reason: 'Причина' };
+function detailLines(details) {
+  return Object.entries(DETAILS).filter(([key]) => details?.[key] !== undefined && details[key] !== null)
+    .map(([key, title]) => {
+      const value = details[key];
+      if (typeof value !== 'object') return { title, text: key === 'year' || typeof value === 'string' ? String(value).replace(/ \(core\.[\w.]+\)/, '') : num(value) };
+      const pairs = Object.entries(value).map(([k, v]) => `${k} – ${key === 'rejected_share_by_source' ? percent(v, 2) : num(v)}`);
+      return { title, text: pairs.length ? pairs.join(', ') : 'нет' };
+    });
+}
+// Запись, попавшая в карантин, словами
+const SNAPSHOT = { job_name: 'Должность', employer_name: 'Работодатель', creation_date: 'Опубликована', territory_code: 'Код территории', region_code: 'Код региона',
+                   work_places: 'Рабочих мест', salary_min: 'Зарплата от, руб.', salary_max: 'Зарплата до, руб.', vacancy_url: 'Вакансия',
+                   total: 'Итог', sum_parts: 'Сумма слагаемых', value_aggregate: 'Значение свода', value: 'Значение', period: 'Период', indicator_code: 'Показатель' };
+function snapshotLines(snapshot) {
+  return Object.entries(SNAPSHOT).filter(([key]) => snapshot?.[key] !== undefined && snapshot[key] !== null && snapshot[key] !== '')
+    .map(([key, title]) => {
+      const value = snapshot[key];
+      if (key === 'vacancy_url') return { title, link: /^https?:/.test(value) ? value : null, text: value };
+      if (key === 'creation_date' || key === 'period') return { title, text: formatDate(value) };
+      return { title, text: typeof value === 'number' ? num(value) : value };
+    });
+}
+// Витрины пересчитываются в фоне, одним расчётом на серию решений
+const REFRESH_NOTE = 'Витрины обновятся через несколько минут.';
+
 // Проверки качества
 export const QualityTab = {
-  components: { Badge, Help },
+  components: { Badge, Help, Drawer },
   setup() {
     const rules = ref([]);
     const runs = ref([]);
@@ -50,13 +93,15 @@ export const QualityTab = {
         [rules.value, runs.value] = await Promise.all([api('GET', `/api/quality/rules?${q}`), api('GET', '/api/quality/runs?limit=10')]);
       } catch (e) { error.value = e.message; }
     }
-    const shown = computed(() => filter.problemsOnly ? rules.value.filter(r => ['failed', 'warning'].includes(r.last_status)) : rules.value);
+    const violated = (r) => r.is_enabled && ['failed', 'warning'].includes(r.last_status);  // итог отключённого правила не действует
+    const shown = computed(() => filter.problemsOnly ? rules.value.filter(violated) : rules.value);
     const byType = computed(() => {
       const acc = {};
       for (const r of rules.value) {
+        if (!r.is_enabled) continue;
         const t = (acc[r.check_type] ||= { total: 0, failed: 0 });
         t.total += 1;
-        if (['failed', 'warning'].includes(r.last_status)) t.failed += 1;
+        if (violated(r)) t.failed += 1;
       }
       return acc;
     });
@@ -78,7 +123,7 @@ export const QualityTab = {
     }
     onMounted(load);
     return { rules, runs, filter, shown, byType, selected, history, error, notice, busy, load, runChecks, toggle, open,
-             CHECK_TYPES, RESULT, formatDateTime, num, JSON };
+             CHECK_TYPES, RESULT, formatDateTime, num, measured, ruleTitle, detailLines };
   },
   template: `
     <section>
@@ -90,7 +135,7 @@ export const QualityTab = {
       <div class="kpi-row">
         <div v-for="(title, code) in CHECK_TYPES" :key="code" class="kpi clickable" :class="{ active: filter.type === code }"
              @click="filter.type = filter.type === code ? '' : code; filter.origin = ''; load()">
-          <span :class="{ 'text-danger': byType[code]?.failed }">{{ byType[code]?.failed ?? 0 }} / {{ byType[code]?.total ?? 0 }}</span>{{ title }}
+          <span :class="{ 'text-danger': byType[code]?.failed }">{{ byType[code]?.failed ?? 0 }}</span>из {{ byType[code]?.total ?? 0 }} с нарушениями<b>{{ title }}</b>
         </div>
       </div>
       <div class="filters">
@@ -100,48 +145,46 @@ export const QualityTab = {
         <label class="checkbox"><input type="checkbox" v-model="filter.problemsOnly"> только с нарушениями</label>
       </div>
       <div class="table-wrap">
-        <table>
-          <thead><tr><th>Правило</th><th>Тип</th><th>Результат</th><th>Проверено</th><th>Нарушений</th><th>Значение</th><th>В карантине</th><th>Проверено в</th><th></th></tr></thead>
+        <table class="runs">
+          <thead><tr><th>Правило</th><th>Тип</th><th>Результат</th><th>Проверено</th><th>Нарушений</th><th>Значение</th><th>В карантине</th><th class="wide-only">Проверено в</th><th></th></tr></thead>
           <tbody>
             <tr v-for="r in shown" :key="r.code" class="clickable" :class="{ disabled: !r.is_enabled, selected: selected && selected.code === r.code }" @click="open(r)">
-              <td><div>{{ r.name }}</div><div class="hint">{{ r.code }}</div>
+              <td><div>{{ ruleTitle(r.name, r.form_years) }}</div><div class="hint">{{ r.code }}</div>
                 <div class="hint text-warning" v-if="r.suspicion_text">⚠ {{ r.suspicion_text }}</div></td>
-              <td class="nowrap">{{ CHECK_TYPES[r.check_type] }}</td>
+              <td>{{ CHECK_TYPES[r.check_type] }}</td>
               <td><Badge :map="RESULT" :value="r.last_status" /></td>
               <td>{{ num(r.checked_count) }}</td><td :class="{ 'text-danger': r.failed_count }">{{ num(r.failed_count) }}</td>
-              <td>{{ num(r.measured_value) }}</td><td>{{ r.open_quarantine || '' }}</td>
-              <td class="nowrap">{{ formatDateTime(r.checked_at) }}</td>
+              <td class="nowrap">{{ measured(r.code, r.measured_value) }}</td><td>{{ r.open_quarantine || '' }}</td>
+              <td class="nowrap wide-only">{{ formatDateTime(r.checked_at) }}</td>
               <td class="actions"><button @click.stop="toggle(r)">{{ r.is_enabled ? 'Отключить' : 'Включить' }}</button></td>
             </tr>
-            <tr v-if="!shown.length"><td colspan="9" class="muted">Правил нет</td></tr>
+            <tr v-if="!shown.length"><td colspan="9" class="muted empty">Правил нет</td></tr>
           </tbody>
         </table>
       </div>
-      <div v-if="selected" class="card">
-        <div class="section-head"><h3>{{ selected.name }}</h3><button @click="selected = null">Закрыть</button></div>
+      <Drawer v-if="selected" :title="ruleTitle(selected.name, selected.form_years)" @close="selected = null">
         <p>{{ selected.description }}</p>
         <dl class="props">
           <dt>Объект</dt><dd><code>{{ selected.target_object }}</code></dd>
           <dt>Важность</dt><dd>{{ selected.severity === 'error' ? 'ошибка' : 'предупреждение' }}</dd>
           <dt>При нарушении</dt><dd>{{ selected.creates_quarantine ? 'записи помещаются в карантин' : 'фиксируется результат проверки' }}</dd>
-          <dt v-if="selected.details && Object.keys(selected.details).length">Подробности</dt>
-          <dd v-if="selected.details && Object.keys(selected.details).length" class="details"><code>{{ JSON.stringify(selected.details) }}</code></dd>
+          <template v-for="d in detailLines(selected.details)" :key="d.title"><dt>{{ d.title }}</dt><dd>{{ d.text }}</dd></template>
         </dl>
         <div class="table-wrap">
-          <table><thead><tr><th>Проверено в</th><th>Результат</th><th>Проверено</th><th>Нарушений</th><th>Значение</th><th>Загрузка</th></tr></thead>
+          <table><thead><tr><th>Когда</th><th>Результат</th><th>Записей</th><th>Нарушений</th><th>Значение</th><th>Повод</th></tr></thead>
             <tbody><tr v-for="(h, i) in history" :key="i">
               <td class="nowrap">{{ formatDateTime(h.checked_at) }}</td><td><Badge :map="RESULT" :value="h.status" /></td>
-              <td>{{ num(h.checked_count) }}</td><td>{{ num(h.failed_count) }}</td><td>{{ num(h.measured_value) }}</td>
-              <td>{{ h.load_run_id ? '№' + h.load_run_id : 'вручную' }}</td>
+              <td>{{ num(h.checked_count) }}</td><td>{{ num(h.failed_count) }}</td><td class="nowrap">{{ measured(selected.code, h.measured_value) }}</td>
+              <td class="nowrap">{{ h.load_run_id ? 'загрузка №' + h.load_run_id : h.manual ? 'вручную' : 'при запуске' }}</td>
             </tr></tbody>
           </table>
         </div>
-      </div>
+      </Drawer>
       <h3>Последние прогоны</h3>
       <div class="table-wrap">
-        <table><thead><tr><th>№</th><th>Повод</th><th>Начало</th><th>Длительность</th><th>Правил</th><th>С нарушениями</th><th>Новых в карантине</th><th>Устранено</th></tr></thead>
+        <table><thead><tr><th>№</th><th>Повод</th><th>Начало</th><th>Длительность</th><th>Правил<Help text="После загрузки проверяются только правила, которых касаются её данные. Все правила проверяются по кнопке «Запустить проверки» и после обновления программы." /></th><th>С нарушениями</th><th>Новых в карантине</th><th>Устранено</th></tr></thead>
           <tbody><tr v-for="r in runs" :key="r.id">
-            <td>{{ r.id }}</td><td>{{ r.source_name ? 'Загрузка №' + r.load_run_id + ', ' + r.source_name : 'Вручную (' + (r.started_by || '–') + ')' }}</td>
+            <td>{{ r.id }}</td><td>{{ r.load_run_id ? 'Загрузка №' + r.load_run_id + ', ' + r.source_name : r.started_by ? 'Вручную, ' + r.started_by : 'При запуске программы' }}</td>
             <td class="nowrap">{{ formatDateTime(r.started_at) }}</td><td>{{ r.duration_sec != null ? Math.round(r.duration_sec) + ' с' : '–' }}</td>
             <td>{{ r.rules_checked }}</td><td>{{ r.rules_failed }}</td><td>{{ r.new_quarantine }}</td><td>{{ r.resolved_quarantine }}</td>
           </tr></tbody>
@@ -152,7 +195,7 @@ export const QualityTab = {
 
 // Карантин
 export const QuarantineTab = {
-  components: { Badge, Help },
+  components: { Badge, Help, Drawer },
   setup() {
     const data = ref({ items: [], counts: {}, rules: [], years: [], found: 0, has_more: false });
     const groups = ref([]);
@@ -193,17 +236,21 @@ export const QuarantineTab = {
     function shareText(share) {
       if (share === null || share === undefined) return '–';
       const pct = Number(share) * 100;
-      return `${pct.toFixed(pct < 1 ? 2 : 1).replace('.', ',')} %`;
+      return `${decimal(pct.toFixed(pct < 1 ? 2 : 1))} %`;
     }
+    // Вопрос перед групповым решением: действие и число случаев на виду
+    const VERBS = { accept: 'Принять', reject: 'Отклонить', take: 'Взять в работу' };
+    const agree = (action, n, text) => ask({ title: `${VERBS[action]} ${plural(n, 'случай', 'случая', 'случаев')}?`, text,
+      action: VERBS[action], danger: action === 'reject' });
     async function applyFilter(action) {
       error.value = ''; notice.value = '';
       if (action === 'reject' && !filterForm.comment) { error.value = 'Для отклонения укажите причину в комментарии'; return; }
-      if (!confirm(`Применить решение ко всем открытым случаям отбора (${data.value.found})?`)) return;
+      if (!(await agree(action, data.value.found, 'Решение получат все открытые случаи отбора.'))) return;
       try {
         const r = await api('POST', '/api/quality/quarantine/filter-decision', {
           rule: filter.rule || null, cause: filter.cause || null, year: filter.year ? Number(filter.year) : null,
           share: filter.share || null, action, comment: filterForm.comment || null });
-        notice.value = `Обработано случаев ${r.updated}`;
+        notice.value = `Обработано случаев ${r.updated}. ${REFRESH_NOTE}`;
         filterForm.comment = '';
         await load();
       } catch (e) { error.value = e.message; }
@@ -216,11 +263,11 @@ export const QuarantineTab = {
     async function applyGroup(action) {
       error.value = ''; notice.value = '';
       if (action === 'reject' && !groupForm.comment) { error.value = 'Для отклонения укажите причину в комментарии'; return; }
-      if (!confirm(`Применить решение к ${group.value.open} случаям группы?`)) return;
+      if (!(await agree(action, group.value.open, 'Решение получат все открытые случаи этой причины.'))) return;
       try {
         const r = await api('POST', '/api/quality/quarantine/group',
                             { rule_code: group.value.rule_code, cause: group.value.cause, action, comment: groupForm.comment || null });
-        notice.value = `Обработано случаев ${r.updated}`;
+        notice.value = `Обработано случаев ${r.updated}. ${REFRESH_NOTE}`;
         await load();
       } catch (e) { error.value = e.message; }
     }
@@ -228,7 +275,8 @@ export const QuarantineTab = {
       error.value = ''; notice.value = '';
       const g = group.value;
       if (!groupForm.comment) { error.value = 'Укажите, почему расхождение в этой графе не считается ошибкой'; return; }
-      if (!confirm(`Исключить ${causeText(g)} из соотношения «${g.expression}»? Правило перестанет её проверять.`)) return;
+      if (!(await ask({ title: `Исключить ${causeText(g)} из соотношения?`, text: `${g.expression}\n\nПравило перестанет её проверять для всех лет и территорий.`,
+        action: 'Исключить', danger: true }))) return;
       try {
         const r = await api('POST', `/api/quality/rules/${g.rule_code}/exceptions`, { index: g.index, comment: groupForm.comment });
         notice.value = `${causeText(g)} исключена из соотношения, случаев закрыто ${r.closed}. Правило больше не проверяет её.`;
@@ -248,7 +296,7 @@ export const QuarantineTab = {
       if (action === 'correct') body.corrected_value = form.corrected === '' ? null : Number(form.corrected.replace(',', '.'));
       try {
         await api('POST', `/api/quality/quarantine/${selected.value.id}/decision`, body);
-        notice.value = 'Решение сохранено';
+        notice.value = ['take', 'return'].includes(action) ? 'Решение сохранено.' : `Решение сохранено. ${REFRESH_NOTE}`;
         const id = selected.value.id;
         await load();
         selected.value = await api('GET', `/api/quality/quarantine/${id}`);
@@ -265,24 +313,30 @@ export const QuarantineTab = {
     }
     async function bulk(action) {
       if (action === 'reject' && !form.comment) { error.value = 'Для отклонения укажите причину в комментарии'; return; }
-      if (!confirm(`Применить решение к ${checked.value.size} случаям?`)) return;
+      if (!(await agree(action, checked.value.size, 'Решение получат отмеченные случаи.'))) return;
       try {
         const r = await api('POST', '/api/quality/quarantine/bulk', { ids: [...checked.value], action, comment: form.comment || null });
-        notice.value = `Обработано случаев ${r.updated}`;
+        notice.value = `Обработано случаев ${r.updated}. ${REFRESH_NOTE}`;
         await load();
       } catch (e) { error.value = e.message; }
     }
     const isOpen = (s) => ['new', 'in_review'].includes(s);
+    // После решения методист сразу переходит к следующему открытому случаю списка
+    const following = computed(() => {
+      const items = data.value.items;
+      const at = items.findIndex(i => i.id === selected.value?.id);
+      return items.slice(at + 1).find(i => isOpen(i.status)) || items.find(i => isOpen(i.status) && i.id !== selected.value?.id) || null;
+    });
     function keyText(item) {
       const k = item.record_key;
-      if (k.vacancy_id) return `вакансия ${k.vacancy_id}`;
+      if (k.vacancy_id) return `вакансия ${k.vacancy_id.slice(0, 8)}…`;
       if (k.section_code) return `${k.year} · ${k.territory_code} · разд. ${k.section_code}, стр. ${k.row_no}, гр. ${k.col_no}`;
       return JSON.stringify(k);
     }
     onMounted(load);
     return { data, groups, filter, selected, group, checked, form, groupForm, error, notice, load, open, decide, toggleCheck,
-             toggleAll, bulk, isOpen, keyText, openGroup, showGroup, causeText, applyGroup, excludeIndex, shareText, applyFilter, filterForm,
-             Q_STATUS, CHECK_TYPES, formatDateTime, num, JSON, PAGE };
+             toggleAll, bulk, isOpen, following, keyText, openGroup, showGroup, causeText, applyGroup, excludeIndex, shareText, applyFilter, filterForm,
+             Q_STATUS, CHECK_TYPES, formatDateTime, num, ruleTitle, snapshotLines, PAGE };
   },
   template: `
     <section>
@@ -296,7 +350,7 @@ export const QuarantineTab = {
           <option v-for="(s, code) in Q_STATUS" :value="code">{{ s.title }} ({{ data.counts[code] || 0 }})</option>
         </select></label>
         <label>Правило<select v-model="filter.rule" @change="filter.cause = ''; filter.offset = 0; load()">
-          <option value="">все</option><option v-for="r in data.rules" :value="r.code">{{ r.name }} ({{ r.open }}/{{ r.total }})</option>
+          <option value="">все</option><option v-for="r in data.rules" :value="r.code">{{ ruleTitle(r.name, r.form_years) }} (открыто {{ r.open }} из {{ r.total }})</option>
         </select></label>
         <label>Год<select v-model="filter.year" @change="filter.offset = 0; load()">
           <option value="">все</option><option v-for="y in data.years" :value="y">{{ y }}</option>
@@ -321,7 +375,7 @@ export const QuarantineTab = {
             <tbody>
               <tr v-for="g in groups" :key="g.rule_code + g.cause" class="clickable"
                   :class="{ selected: group && group.rule_code === g.rule_code && group.cause === g.cause }" @click="openGroup(g)">
-                <td><div>{{ g.rule_name }}</div><div class="hint">{{ CHECK_TYPES[g.check_type] }}</div>
+                <td><div>{{ ruleTitle(g.rule_name, g.form_years) }}</div><div class="hint">{{ CHECK_TYPES[g.check_type] }}</div>
                   <div class="hint text-warning" v-if="g.suspicion_text">⚠ {{ g.suspicion_text }}</div></td>
                 <td><div>{{ causeText(g) }}</div>
                   <div class="hint details" v-if="g.index != null">{{ g.cause_label }}</div>
@@ -364,15 +418,15 @@ export const QuarantineTab = {
             <tr v-for="i in data.items" :key="i.id" class="clickable" :class="{ selected: selected && selected.id === i.id }" @click="open(i)">
               <td @click.stop><input v-if="isOpen(i.status)" type="checkbox" :checked="checked.has(i.id)" @change="toggleCheck(i.id)"></td>
               <td>№{{ i.id }}</td>
-              <td><div>{{ i.rule_name }}</div><div class="hint">{{ CHECK_TYPES[i.check_type] }}</div></td>
-              <td class="nowrap">{{ keyText(i) }}</td>
-              <td class="details">{{ i.problem }}</td>
+              <td><div>{{ ruleTitle(i.rule_name, i.form_years) }}</div><div class="hint">{{ CHECK_TYPES[i.check_type] }}</div></td>
+              <td class="nowrap" :title="i.record_key.vacancy_id || ''">{{ keyText(i) }}</td>
+              <td>{{ i.problem }}</td>
               <td>{{ num(i.deviation) }}</td>
               <td class="nowrap">{{ shareText(i.deviation_share) }}</td>
               <td><Badge :map="Q_STATUS" :value="i.status" /><div class="hint" v-if="i.assigned_to && i.status === 'in_review'">{{ i.assigned_to }}</div></td>
               <td class="nowrap">{{ formatDateTime(i.created_at) }}</td>
             </tr>
-            <tr v-if="!data.items.length"><td colspan="9" class="muted">Случаев нет</td></tr>
+            <tr v-if="!data.items.length"><td colspan="9" class="muted empty">Случаев нет</td></tr>
           </tbody>
         </table>
       </div>
@@ -381,8 +435,8 @@ export const QuarantineTab = {
         <button :disabled="!data.has_more" @click="filter.offset += PAGE; load()">Вперёд →</button>
       </div>
 
-      <div v-if="selected" class="card">
-        <div class="section-head"><h3>Случай №{{ selected.id }}, {{ selected.rule_name }}</h3><button @click="selected = null">Закрыть</button></div>
+      <Drawer v-if="selected" :title="'Случай №' + selected.id" @close="selected = null">
+        <p class="hint">{{ selected.rule_name }}</p>
         <p>{{ selected.problem }}</p>
         <dl class="props">
           <dt>Состояние</dt><dd><Badge :map="Q_STATUS" :value="selected.status" /></dd>
@@ -394,7 +448,8 @@ export const QuarantineTab = {
             <dt>Значение сейчас</dt><dd>{{ num(selected.context.current_value) }}</dd>
             <dt v-if="selected.context.current_deviation !== null">Отклонение сейчас</dt><dd v-if="selected.context.current_deviation !== null">{{ num(selected.context.current_deviation) }}</dd>
           </template>
-          <dt>Данные записи</dt><dd><details class="more"><summary>Подробнее</summary><code class="details">{{ JSON.stringify(selected.record_snapshot) }}</code></details></dd>
+          <template v-for="s in snapshotLines(selected.record_snapshot)" :key="s.title"><dt>{{ s.title }}</dt>
+            <dd><a v-if="s.link" :href="s.link" target="_blank" rel="noopener noreferrer">открыть на портале</a><template v-else>{{ s.text }}</template></dd></template>
           <dt>Правило</dt><dd>{{ selected.rule_description }}</dd>
           <template v-if="selected.decision_at">
             <dt>Решение</dt><dd>{{ selected.decision_login }}, {{ formatDateTime(selected.decision_at) }}</dd>
@@ -412,14 +467,15 @@ export const QuarantineTab = {
             <button v-if="selected.object_table === 'core.form_1pk_values'" @click="decide('correct')">Исправить</button>
             <button class="danger" @click="decide('reject')">Отклонить</button>
           </div>
-          <p class="hint">Принять: запись верна. Отклонить: запись исключается из витрин.</p>
+          <p class="hint">«Принять» означает, что запись верна. «Отклонить» исключает её из витрин.</p>
         </form>
+        <div class="buttons" v-if="following"><button @click="open(following)">Следующий открытый случай →</button></div>
         <h3>История</h3>
         <div class="log"><div v-for="(h, i) in selected.history" :key="i">
           <span class="muted">{{ formatDateTime(h.changed_at) }}</span> {{ h.old_status ? Q_STATUS[h.old_status].title + ' → ' : '' }}{{ Q_STATUS[h.new_status].title }}
           <span v-if="h.changed_by">· {{ h.changed_by }}</span><span v-if="h.comment"> · {{ h.comment }}</span>
         </div></div>
-      </div>
+      </Drawer>
     </section>`,
 };
 
@@ -464,13 +520,15 @@ export const FormVersionsTab = {
     const unitOf = (rule) => (['cols_sum', 'col_le'].includes(rule.kind) ? 'строка' : 'графа');
     async function restore(rule, exception) {
       error.value = '';
-      if (!confirm(`Вернуть ${unitOf(rule)} ${exception.index} в проверку соотношения?`)) return;
+      if (!(await ask({ title: `Вернуть ${unitOf(rule)} ${exception.index} в проверку?`, text: 'Правило снова будет её проверять, начиная со следующей проверки.', action: 'Вернуть' }))) return;
       try {
         await api('DELETE', `/api/quality/rules/${rule.code}/exceptions/${exception.index}`);
         await openSection(section.value);
       } catch (e) { error.value = e.message; }
     }
-    return { versions, version, sections, section, error, openVersion, openSection, rulesByRow, rulesByCol, formatDateTime,
+    // В бланке после приказа идут незаполненные строки «О внесении изменений (при наличии) от ____ № ____»
+    const approved = (text) => (text || '').replace(/\s*О внесении изменений \(при наличии\).*$/s, '');
+    return { versions, version, sections, section, error, openVersion, openSection, rulesByRow, rulesByCol, formatDateTime, approved,
              unitOf, restore };
   },
   template: `
@@ -479,12 +537,12 @@ export const FormVersionsTab = {
       <p class="hint">Версия создаётся сама при изменении бланка.</p>
       <p v-if="error" class="error">{{ error }}</p>
       <div class="table-wrap">
-        <table><thead><tr><th>Версия</th><th>Годы</th><th>Разделов</th><th>Строк</th><th>Граф</th><th>Контрольных соотношений</th><th>Сводов</th><th>Утверждена</th></tr></thead>
+        <table><thead><tr><th>Годы</th><th>Версия</th><th>Разделов</th><th>Строк</th><th>Граф</th><th>Контрольных соотношений</th><th>Сводов</th><th>Утверждена</th></tr></thead>
           <tbody><tr v-for="v in versions" :key="v.id" class="clickable" :class="{ selected: version && version.id === v.id }" @click="openVersion(v)">
-            <td>№{{ v.id }}<div class="hint">{{ v.signature.slice(0, 12) }}…</div></td><td>{{ v.valid_from_year }}–{{ v.valid_to_year }}</td>
+            <td class="nowrap"><b>{{ v.valid_from_year === v.valid_to_year ? v.valid_from_year : v.valid_from_year + '–' + v.valid_to_year }}</b></td><td :title="'Отпечаток состава бланка ' + v.signature">№{{ v.id }}</td>
             <td>{{ v.sections }}</td><td>{{ v.rows }}</td><td>{{ v.columns }}</td><td>{{ v.control_ratios }}</td><td>{{ v.submissions }}</td>
-            <td class="details">{{ (v.approved_by || '').slice(0, 80) }}</td>
-          </tr><tr v-if="!versions.length"><td colspan="8" class="muted">Своды 1-ПК ещё не загружены</td></tr></tbody>
+            <td class="hint">{{ approved(v.approved_by) }}</td>
+          </tr><tr v-if="!versions.length"><td colspan="8" class="muted empty">Своды 1-ПК ещё не загружены</td></tr></tbody>
         </table>
       </div>
       <div v-if="version" class="data-layout">

@@ -12,6 +12,7 @@ from fastapi.responses import Response
 from dpo_monitor.api.deps import CurrentUser, require_role
 from dpo_monitor.db.pool import connection
 from dpo_monitor.safe_export import SafeCsvWriter
+from dpo_monitor.text import fold_case
 
 router = APIRouter(prefix="/api/pk", tags=["pk"])
 mart_readers = require_role("analyst", "engineer")
@@ -72,9 +73,10 @@ def indicators(q: str = Query("", max_length=100), section: str | None = None, t
                limit: int = Query(100, ge=1, le=500), user: CurrentUser = Depends(mart_readers)) -> dict:
     """Показатели с рядом значений по годам, поиск по наименованию и коду."""
     where, args = [], []
-    for word in q.lower().split():
-        where.append("(lower(i.name) like %s or lower(i.row_name) like %s or lower(i.col_caption) like %s or i.code like %s)")
-        args += [f"%{word}%"] * 4
+    for word in fold_case(q).split():
+        where.append("""(position(%s in mart.fold_case(i.name)) > 0 or position(%s in mart.fold_case(i.row_name)) > 0
+                         or position(%s in mart.fold_case(i.col_caption)) > 0 or position(%s in i.code) > 0)""")
+        args += [word] * 4
     if section:
         where.append("i.section_code = %s")
         args.append(section)

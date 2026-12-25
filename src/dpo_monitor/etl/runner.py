@@ -29,20 +29,92 @@ class RunAlreadyActive(Exception):
 _quality_lock = threading.Lock()
 
 
-def run_quality_and_marts(load_run_id: int | None = None, user_id: int | None = None, role: str = "etl") -> dict:
-    """Проверки качества и пересчёт витрин отдельными транзакциями, итоги проверок сохраняются и при сбое витрин."""
+def run_quality_and_marts(load_run_id: int | None = None, user_id: int | None = None, role: str = "etl",
+                          scope: str = "all", light: bool = False) -> dict:
+    """Проверки качества и пересчёт витрин отдельными транзакциями, итоги проверок сохраняются и при сбое витрин.
+    scope – область проверок (Source.quality_scope), light – только лёгкие витрины."""
     with _quality_lock:
         with connection(role) as conn:
             if user_id is not None:
                 conn.execute("select set_config('dpo.user_id', %s, true)", (str(user_id),))
+            conn.execute("select set_config('dpo.quality_scope', %s, true)", (scope,))
             conn.execute("call meta.run_quality_checks(%s, %s)", (load_run_id, user_id))
             summary = conn.execute(
                 """select id, rules_checked, rules_failed, new_quarantine, resolved_quarantine,
                           extract(epoch from (finished_at - started_at))::float8 as duration_sec
                      from meta.quality_runs order by id desc limit 1""").fetchone()
         with connection("etl") as conn:
-            conn.execute("call mart.refresh_all()")
+            if light:
+                started = time.monotonic()
+                conn.execute("call mart.refresh_reference()")
+                conn.execute("""insert into meta.mart_refreshes (started_at, finished_at, duration_ms)
+                                values (now(), clock_timestamp(), %s)""", (round((time.monotonic() - started) * 1000),))
+            else:
+                conn.execute("call mart.refresh_all()")
     return summary
+
+
+def derived_plan(source: Source, changed: bool, behind: bool) -> tuple[str, bool]:
+    """Что пересчитать после загрузки: область проверок и достаточно ли лёгких витрин.
+
+    Загрузка без новых и изменённых записей витрин не меняет, кроме вакансий: они сдвигают последний полный день.
+    behind – прошлая загрузка или решение методиста ещё не попали в витрины, тогда пересчитывается всё."""
+    if behind:
+        return "all", False
+    if source.light_marts or not (changed or source.quality_scope == "vacancies"):
+        return "light", True
+    return source.quality_scope, False
+
+
+class MartsRefresher:
+    """Пересчёт витрин после решений методиста. Решения идут одно за другим, пересчёт занимает минуты, поэтому
+    он выполняется в фоне один раз для всей серии, через DELAY секунд после последнего решения."""
+
+    DELAY = 20.0
+
+    def __init__(self, refresh=None) -> None:
+        self._refresh = refresh or self._refresh_marts
+        self._lock = threading.Lock()
+        self._due: float | None = None
+        self._thread: threading.Thread | None = None
+
+    @staticmethod
+    def _refresh_marts() -> None:
+        with _quality_lock, connection("etl") as conn:
+            conn.execute("call mart.refresh_all()")
+
+    def request(self) -> None:
+        with self._lock:
+            self._due = time.monotonic() + self.DELAY
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._work, name="marts", daemon=True)
+                self._thread.start()
+
+    @property
+    def pending(self) -> bool:
+        with self._lock:
+            return self._thread is not None
+
+    def _work(self) -> None:
+        while True:
+            with self._lock:
+                left = self._due - time.monotonic() if self._due is not None else None
+                if left is None:
+                    self._thread = None
+                    return
+                if left <= 0:
+                    self._due = None  # решения, принятые во время пересчёта, вызовут ещё один
+            if left > 0:
+                time.sleep(min(left, 1.0))
+                continue
+            try:
+                self._refresh()
+                log.info("Витрины пересчитаны после решений по карантину")
+            except Exception:  # noqa: BLE001 – при следующем запуске витрины догонит stale_derived
+                log.exception("Витрины не пересчитаны после решений по карантину")
+
+
+marts_refresher = MartsRefresher()
 
 
 class Runner:
@@ -107,12 +179,27 @@ class Runner:
         except Exception as exc:  # noqa: BLE001
             ctx.log("ERROR", f"Прогноз рынка труда не рассчитан. {type(exc).__name__} – {exc}")
 
-    def _refresh_marts(self, ctx: RunContext) -> None:
+    @staticmethod
+    def _derived_behind(run_id: int) -> bool:
+        """Есть ли прошлая загрузка или решение по карантину, после которых витрины не пересчитывались."""
+        with connection("etl") as conn:
+            return conn.execute(
+                """with done as (select coalesce(max(started_at), '-infinity') as at from meta.mart_refreshes)
+                   select exists (select 1 from meta.load_runs r, done where r.id <> %s
+                                    and r.status in ('success', 'partial') and r.finished_at > done.at)
+                       or exists (select 1 from meta.quarantine q, done where q.decision_at > done.at) as behind""",
+                (run_id,)).fetchone()["behind"]
+
+    def _refresh_marts(self, ctx: RunContext, source: Source) -> None:
         """Проверки качества, затем пересчёт витрин, так как витрины учитывают карантин."""
         started = time.monotonic()
+        # Повторный разбор мог изменить правила проверок, хотя значения остались прежними
+        reparsed = any(ctx.params.get(flag) for flag in ("force", "reparse", "cells_only"))
+        changed = bool(ctx.derived_changed or reparsed or ctx.stats.inserted or ctx.stats.updated)
         try:
             with self._marts_lock:
-                summary = run_quality_and_marts(load_run_id=ctx.run_id)
+                scope, light = derived_plan(source, changed, self._derived_behind(ctx.run_id))
+                summary = run_quality_and_marts(load_run_id=ctx.run_id, scope=scope, light=light)
             ctx.info(f"Проверки качества выполнены, правил {summary['rules_checked']}, с нарушениями {summary['rules_failed']}, "
                      f"новых случаев в карантине {summary['new_quarantine']}, устранено {summary['resolved_quarantine']}")
             ctx.info(f"Витрины обновлены, проверки и пересчёт заняли {time.monotonic() - started:.1f} с")
@@ -183,7 +270,8 @@ class Runner:
         with connection("etl") as conn:
             row = conn.execute(
                 """select (select max(finished_at) from meta.load_runs where status in ('success', 'partial')) as last_load,
-                          (select max(finished_at) from meta.mart_refreshes) as last_refresh,
+                          (select max(started_at) from meta.mart_refreshes) as last_refresh,
+                          (select max(decision_at) from meta.quarantine) as last_decision,
                           (select max(finished_at) from meta.load_runs where status in ('success', 'partial')
                               and source_code = 'trudvsem_vacancies') as last_vacancies,
                           (select max(id) from meta.load_runs where status in ('success', 'partial')
@@ -197,7 +285,7 @@ class Runner:
                           (select max(started_at) from meta.forecast_runs where target <> 'new_dpo_vacancies'
                               and status in ('success', 'insufficient_data')) as last_labour_forecast""").fetchone()
         later = lambda a, b: a is not None and (b is None or a > b)  # noqa: E731
-        return {"marts": later(row["last_load"], row["last_refresh"]),
+        return {"marts": later(row["last_load"], row["last_refresh"]) or later(row["last_decision"], row["last_refresh"]),
                 "vacancy_forecast": later(row["last_vacancies"], row["last_vacancy_forecast"]),
                 "labour_forecast": later(row["last_labour"], row["last_labour_forecast"]),
                 "vacancies_run": row["vacancies_run"], "labour_run": row["labour_run"]}
@@ -356,7 +444,7 @@ class Runner:
         # Свежесть и статус на операционном дашборде – сразу, не дожидаясь проверок качества и витрин
         self.refresh_ops()
         if status in ("success", "partial") or ctx.derived_changed:
-            self._refresh_marts(ctx)
+            self._refresh_marts(ctx, source)
             if source.code == "trudvsem_vacancies" and get_settings().forecast.run_after_load:
                 self._run_forecast(ctx)
             if source.code == "rosstat_labour" and get_settings().labour_forecast.run_after_load:

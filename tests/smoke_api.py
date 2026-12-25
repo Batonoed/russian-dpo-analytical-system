@@ -19,10 +19,14 @@ anon = httpx.Client(base_url=BASE, headers=H)
 r = anon.get("/api/setup/status")
 check("статус первичной настройки", r.status_code == 200 and r.json()["needs_setup"] is True, r.text)
 check("без сессии /me → 401", anon.get("/api/auth/me").status_code == 401)
+english, russian = anon.get("/static/en/settings.js"), anon.get("/static/settings.js")
+check("английская версия экранов собирается по словарю", english.status_code == 200 and "Sign out" in english.text and "Выйти" not in english.text
+      and "Выйти" in russian.text and anon.get("/static/en/нет.js").status_code == 404, english.text[:200])
 check("слабый пароль отклонён", anon.post("/api/setup", json={"login": "admin", "password": "123"}).status_code == 422)
 
 r = admin.post("/api/setup", json={"login": "admin", "password": "Admin12345"})
 check("мастер создаёт администратора", r.status_code == 200 and r.json()["role"] == "admin", r.text)
+check("клиент узнаёт смещение часов компьютера", isinstance(r.json()["utc_offset"], int), r.text)
 check("вкладки администратора", [t["id"] for t in r.json()["tabs"]] == ["users", "account", "audit", "backups", "settings"])
 check("повторная настройка запрещена", anon.post("/api/setup", json={"login": "admin2", "password": "Admin12345"}).status_code == 409)
 
@@ -72,6 +76,16 @@ check("смена роли инженера на методиста",
 r = eng.post("/api/auth/login", json={"login": "methodist1", "password": "NewPass123"})
 check("вход с новыми данными, вкладки методиста", r.status_code == 200 and r.json()["tabs"][0]["id"] == "quality", r.text)
 
+change = lambda c, old, new: c.post("/api/auth/password", json={"current_password": old, "new_password": new}).status_code  # noqa: E731
+other = httpx.Client(base_url=BASE, headers=H)
+other.post("/api/auth/login", json={"login": "methodist1", "password": "NewPass123"})
+check("смена своего пароля: неверный текущий, прежний и слабый отклонены",
+      [change(eng, "bad", "Newest123"), change(eng, "NewPass123", "NewPass123"), change(eng, "NewPass123", "123")] == [403, 422, 422])
+check("пользователь меняет свой пароль", change(eng, "NewPass123", "Newest123") == 200)
+check("после смены пароля завершены все сеансы", eng.get("/api/auth/me").status_code == 401 and other.get("/api/auth/me").status_code == 401)
+check("вход с новым паролем", eng.post("/api/auth/login", json={"login": "methodist1", "password": "Newest123"}).status_code == 200)
+check("без входа пароль не меняется", change(httpx.Client(base_url=BASE, headers=H), "Newest123", "NewPass123") == 401)
+
 check("неверный текущий пароль при смене своей учётной записи",
       admin.patch("/api/admin/account", json={"current_password": "bad", "login": "root"}).status_code == 403)
 r = admin.patch("/api/admin/account", json={"current_password": "Admin12345", "login": "chief"})
@@ -103,9 +117,15 @@ check("выключение закрывает просмотр сразу", gue
 check("удаление пользователя", admin.delete(f"/api/admin/users/{analyst_id}").status_code == 200)
 check("сессия удалённого пользователя недействительна", bad.get("/api/auth/me").status_code == 401)
 
-audit = admin.get("/api/admin/audit").json()
+audit = admin.get("/api/admin/audit").json()["rows"]
 check("журнал аудита пишется", len(audit) >= 10 and audit[0]["action"] == "user.deleted", str(audit[:2]))
-check("пароли не попадают в аудит", "NewPass123" not in str(audit) and "password_hash" not in str(audit))
+check("пароли не попадают в аудит", "NewPass123" not in str(audit) and "Newest123" not in str(audit) and "password_hash" not in str(audit))
+check("вход при блокировке записан в аудит", any(r["action"] == "auth.login_locked" for r in audit))
+page = lambda **q: admin.get("/api/admin/audit", params=q).json()  # noqa: E731
+first = page(limit=5)
+check("журнал читается порциями", first["has_more"] and page(limit=5, before=first["rows"][-1]["id"])["rows"][0]["id"] < first["rows"][-1]["id"])
+only = page(group="user.,account.", login="root") if "root" in first["logins"] else page(group="user.,account.")
+check("отбор по виду действий", only["rows"] and all(r["action"].startswith(("user.", "account.")) for r in only["rows"]), str(only)[:200])
 
 check("выход", admin.post("/api/auth/logout").status_code == 200 and admin.get("/api/auth/me").status_code == 401)
 check("главная страница отдаётся", anon.get("/").status_code == 200)

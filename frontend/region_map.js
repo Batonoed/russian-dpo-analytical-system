@@ -1,8 +1,10 @@
-// Карта субъектов – карточка предметного дашборда и отдельная вкладка аналитика.
-import { ref, reactive, computed, watch, onMounted, nextTick } from '/static/vendor/vue.esm-browser.prod.js';
-import { api } from '/static/api.js';
-import { themeColors, useChart, num, percent, formatDate } from '/static/charts.js';
+// Карта субъектов – вкладка аналитика.
+import { ref, computed, watch, onMounted, nextTick } from '/static/vendor/vue.esm-browser.prod.js';
+import { api, latest } from '/static/api.js';
+import { themeColors, useChart, num, percent, place, formatDate } from '/static/charts.js';
 import { Help } from '/static/ui.js';
+import { initial, writeRoute } from '/static/route.js';
+import { theme, onThemeChange } from '/static/theme.js';
 
 const stored = (key) => { try { return localStorage.getItem(key); } catch { return null; } };
 const store = (key, value) => { try { localStorage.setItem(key, value); } catch { /* недоступно */ } };
@@ -32,6 +34,15 @@ export const adjTitle = (r) => {
     + (r.adj_check !== null && r.adj_check !== undefined ? `. По вакансиям за год ×${num(2 ** r.adj_check, 2)}` : '');
 };
 
+// Субъекты для вкладки «Сравнение»: выбранный и два соседа по округу с наибольшим спросом
+export function neighbours(regions, code) {
+  const own = regions.find((r) => r.code === code);
+  if (!own) return '';
+  const near = regions.filter((r) => r.code !== code && r.federal_district_code === own.federal_district_code)
+    .sort((a, b) => b.dpo_28d - a.dpo_28d).slice(0, 2);
+  return [own, ...near].map((r) => r.code).join(',');
+}
+
 // Шкала обеспеченности симметрична
 const METRICS = {
   coverage: { name: 'Обеспеченность', value: (r) => r.coverage_zero ? -99 : r.coverage_log2, ratio: true },
@@ -39,6 +50,9 @@ const METRICS = {
   dpo_share: { name: 'Доля ДПО', value: (r) => r.dpo_share, format: (v) => percent(v) },
   dpo_28d: { name: 'ДПО за 28 дн.', value: (r) => r.dpo_28d, format: (v) => num(v) },
 };
+
+// Число и доля: на тёмном фоне больше – светлее, на светлом – темнее, иначе наибольшие значения сливаются с фоном
+const SEQUENCE = { dark: ['#1d3b5c', '#3f83c9', '#d6e9fb'], light: ['#dbe9f6', '#6baed6', '#08519c'] };
 
 let shapes = null;
 // Контуры субъектов загружаются один раз при первом показе карты
@@ -78,14 +92,14 @@ function mapOption(regions, metricKey, chosenCode, europe, el) {
       if (!r) return '';
       const covered = r.coverage_zero || r.coverage_log2 !== null;
       return `<b>${r.name}</b><br>ДПО-вакансий за 28 дней ${num(r.dpo_28d)}, доля ${percent(r.dpo_share)}<br>`
-        + (covered ? `Обеспеченность ${coverageShort(r)}${r.rank_in_section ? `, ${r.rank_in_section}-е место` : ''}` : 'Обеспеченность не рассчитана')
+        + (covered ? `Обеспеченность ${coverageShort(r)}${r.rank_in_section ? `, ${place(r.rank_in_section)}` : ''}` : 'Обеспеченность не рассчитана')
         + (r.adj_zero || r.adj_log2 !== null ? `<br>С поправкой на охват портала ${adjShort(r)}${r.adj_significant === false ? ', отличие в пределах погрешности' : ''}` : '');
     } },
     visualMap: {
       type: 'continuous', calculable: false, hoverLink: false, backgroundColor: c.surface, padding: [6, 12], orient: 'horizontal', left: 'center', bottom: 0, itemHeight: 160, itemWidth: 12,
       min: low, max: high, textStyle: { color: c.muted },
       text: metric.ratio ? ['×8 и больше', '÷8 и меньше'] : [`${metric.format(top)} и больше`, '0'],
-      inRange: { color: metric.ratio ? ['#b2182b', '#ef8a62', '#e6e6e6', '#67a9cf', '#2166ac'] : ['#dbe9f6', '#6baed6', '#08519c'] },
+      inRange: { color: metric.ratio ? ['#b2182b', '#ef8a62', '#e6e6e6', '#67a9cf', '#2166ac'] : SEQUENCE[theme.value] },
       outOfRange: { color: c.surface },
     },
     series: [{ type: 'map', map: 'regions', aspectScale: 1, roam: 'move',
@@ -95,11 +109,10 @@ function mapOption(regions, metricKey, chosenCode, europe, el) {
   };
 }
 
-// Карта с выбором показателя и масштаба. Слот – кнопки справа от переключателей
-export const RegionMap = {
+// Карта с выбором показателя и масштаба. Слот – отбор справа от переключателей
+const RegionMap = {
   components: { Help },
-  props: { regions: { type: Array, required: true }, sectionName: { type: String, default: '' }, selected: { type: String, default: '' },
-           title: { type: String, default: 'Карта субъектов' }, full: { type: Boolean, default: false } },
+  props: { regions: { type: Array, required: true }, sectionName: { type: String, default: '' }, selected: { type: String, default: '' } },
   emits: ['select'],
   setup(props, { emit }) {
     const el = ref(null);
@@ -118,11 +131,12 @@ export const RegionMap = {
     watch(metric, (v) => store('dpo.map.metric', v));
     watch([metric, europe, () => props.regions, () => props.selected], render);
     onMounted(render);
-    return { el, metric, europe, error, METRICS };
+    onThemeChange(render);
+    return { el, metric, europe, error, theme, METRICS };
   },
   template: `
     <div class="card">
-      <div class="section-head wrap"><h3>{{ title }}</h3>
+      <div class="section-head wrap"><h3>Карта субъектов</h3>
         <div class="segmented">
           <button v-for="(m, key) in METRICS" :key="key" :class="{ active: metric === key }" @click="metric = key">{{ m.name }}</button>
         </div>
@@ -133,8 +147,9 @@ export const RegionMap = {
         <slot></slot>
       </div>
       <p v-if="error" class="error">{{ error }}</p>
-      <div ref="el" class="chart map" :class="{ full }"></div>
-      <p class="hint chart-note"><template v-if="METRICS[metric].ratio">Раздел {{ sectionName }}. Красный – обучения меньше, чем у типичного субъекта, синий – больше.<template v-if="metric === 'adjusted'"> Штриховка – отличие в пределах погрешности.</template></template><template v-else>Чем темнее, тем больше.</template> Без заливки – нет данных.<Help text="Щелчок выбирает субъект, карту можно двигать мышью. Обучение учтено там, где находится учебная организация, поэтому красный цвет означает нехватку местных программ, а не обученных работников. Обеспеченность не рассчитывается, если ДПО-вакансий меньше 30 или нет свода 1-ПК. Федеральная территория «Сириус» есть только в таблице дашборда. Контуры – Natural Earth." /></p>
+      <p class="print-only hint">Показатель «{{ METRICS[metric].name }}».</p>
+      <div ref="el" class="chart map"></div>
+      <p class="hint chart-note"><template v-if="METRICS[metric].ratio">Раздел {{ sectionName }}. Красный – обучения меньше, чем у типичного субъекта, синий – больше.<template v-if="metric === 'adjusted'"> Штриховка – отличие в пределах погрешности.</template></template><template v-else>Чем {{ theme === 'dark' ? 'светлее' : 'темнее' }}, тем больше.</template> Без заливки – нет данных.<Help text="Щелчок выбирает субъект, карту можно двигать мышью. Обучение учтено там, где находится учебная организация, поэтому красный цвет означает нехватку местных программ, а не обученных работников. Обеспеченность не рассчитывается, если ДПО-вакансий меньше 30 или нет свода 1-ПК. Федеральная территория «Сириус» есть только в таблице дашборда. Контуры – Natural Earth." /></p>
     </div>`,
 };
 
@@ -146,48 +161,60 @@ export const RegionMapTab = {
     const data = ref(null);
     const error = ref('');
     const busy = ref(false);
-    const section = ref(Number(stored('dpo.subject.section')) || null);
-    const selected = ref((() => { const t = stored('dpo.subject.territory'); return t && t !== 'RU' ? t : ''; })());
+    const section = ref(Number(initial('region-map', 'section', 'dpo.subject.section', '')) || null);
+    const selected = ref((() => { const t = initial('region-map', 'territory', 'dpo.subject.territory', ''); return t !== 'RU' ? t : ''; })());
+    watch(selected, () => writeRoute('region-map', { territory: selected.value, section: section.value }));
+    const begin = latest();
     async function load() {
+      const actual = begin();
       busy.value = true;
       try {
-        data.value = await api('GET', '/api/dashboards/map' + (section.value ? `?section=${section.value}` : ''));
-        if (data.value.ready) { section.value = data.value.section; if (section.value) store('dpo.subject.section', section.value); }
+        const answer = await api('GET', '/api/dashboards/map' + (section.value ? `?section=${section.value}` : ''));
+        if (!actual()) return;
+        data.value = answer;
+        if (data.value.ready) { section.value = data.value.section; if (section.value) store('dpo.subject.section', section.value);
+                                 writeRoute('region-map', { territory: selected.value, section: section.value }); }
         error.value = '';
-      } catch (e) { error.value = e.message; } finally { busy.value = false; }
+      } catch (e) { if (actual()) error.value = e.message; } finally { if (actual()) busy.value = false; }
     }
     const region = computed(() => data.value?.regions?.find((r) => r.code === selected.value) || null);
+    // Маленькие субъекты и города на карте трудно поймать мышью
+    const named = computed(() => [...(data.value?.regions || [])].sort((a, b) => a.name.localeCompare(b.name, 'ru')));
     const sectionName = computed(() => {
       const s = data.value?.sections?.find((x) => x.okved_row_no === data.value.section);
       return s ? `${s.okved_section}. ${s.name}` : '';
     });
     // Дашборд открывается на выбранном субъекте
-    function openDashboard() { store('dpo.subject.territory', selected.value); emit('open', 'subject-dashboard'); }
+    function openCompare() { emit('open', 'compare', { codes: neighbours(data.value.regions, selected.value), section: section.value }); }
+    function openDashboard() { emit('open', 'subject-dashboard', { territory: selected.value, section: section.value }); }
     onMounted(load);
-    return { data, error, busy, section, selected, region, sectionName, load, openDashboard,
-             num, percent, formatDate, coverageText, coverageShort, coverageClass, adjShort, adjInterval, adjClass };
+    return { data, error, busy, section, selected, region, named, sectionName, load, openDashboard, openCompare,
+             num, percent, place, formatDate, coverageText, coverageShort, coverageClass, adjShort, adjInterval, adjClass };
   },
   template: `
     <section class="region-map-tab">
       <p v-if="error" class="error">{{ error }}</p>
       <div v-if="data && !data.ready" class="card">Данных о вакансиях пока нет. Карта заполнится после загрузки «Работы России» и пересчёта витрин.</div>
       <div v-if="data && data.ready" class="map-layout">
-        <RegionMap :regions="data.regions" :section-name="sectionName" :selected="selected" full @select="selected = $event">
+        <RegionMap :regions="data.regions" :section-name="sectionName" :selected="selected" @select="selected = $event">
           <label v-if="data.sections.length" class="inline-select">Раздел
             <select v-model.number="section" @change="load" :disabled="busy">
               <option v-for="s in data.sections" :key="s.okved_row_no" :value="s.okved_row_no">{{ s.okved_section }}. {{ s.name }} ({{ s.regions }} субъ.)</option>
             </select></label>
         </RegionMap>
         <aside class="card map-side">
+          <select v-model="selected" class="map-select" aria-label="Субъект">
+            <option value="">выберите субъект</option>
+            <option v-for="r in named" :key="r.code" :value="r.code">{{ r.name }}</option>
+          </select>
           <template v-if="region">
-            <h3>{{ region.name }}</h3>
             <p class="hint">{{ region.federal_district_name }}</p>
             <dl>
               <dt>ДПО-вакансий за 28 дней</dt><dd>{{ num(region.dpo_28d) }}</dd>
               <dt>Доля ДПО в вакансиях</dt><dd>{{ percent(region.dpo_share) }}</dd>
               <dt>Обеспеченность обучением</dt>
               <dd><b :class="coverageClass(region.coverage_zero ? -99 : region.coverage_log2)">{{ coverageShort(region) }}</b>
-                <div class="hint" v-if="region.coverage_zero || region.coverage_log2 !== null">{{ coverageText(region.coverage_log2, region.coverage_zero) }}<template v-if="region.rank_in_section">, {{ region.rank_in_section }}-е место</template></div>
+                <div class="hint" v-if="region.coverage_zero || region.coverage_log2 !== null">{{ coverageText(region.coverage_log2, region.coverage_zero) }}<template v-if="region.rank_in_section">, {{ place(region.rank_in_section) }}</template></div>
                 <div class="hint" v-else>мало ДПО-вакансий в разделе или нет данных 1-ПК</div></dd>
               <template v-if="data.adjusted">
                 <dt>С поправкой на охват портала</dt>
@@ -199,9 +226,9 @@ export const RegionMapTab = {
                 </template>
               </template>
             </dl>
-            <button class="primary" @click="openDashboard">Открыть в дашборде</button>
+            <div class="buttons"><button class="primary" @click="openDashboard">Открыть в дашборде</button><button @click="openCompare" title="Рядом с соседями по федеральному округу">Сравнить</button></div>
           </template>
-          <p v-else class="muted">Щёлкните субъект на карте, чтобы увидеть его показатели.</p>
+          <p v-else class="muted">Щёлкните субъект на карте или выберите в списке, чтобы увидеть его показатели.</p>
           <p class="hint">Вакансии по {{ formatDate(data.state.vacancies_last_complete_day) }}, 1-ПК за {{ data.state.training_year || '–' }} г.</p>
         </aside>
       </div>

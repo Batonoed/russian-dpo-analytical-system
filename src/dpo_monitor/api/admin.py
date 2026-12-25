@@ -164,13 +164,29 @@ def update_account(body: AccountUpdate, request: Request, user: CurrentUser = De
 
 
 @router.get("/audit")
-def audit_log(limit: int = Query(200, ge=1, le=1000), user: CurrentUser = Depends(admin_only)) -> list[dict]:
+def audit_log(limit: int = Query(200, ge=1, le=1000), before: int | None = None,
+              login: str | None = Query(None, max_length=64), group: str | None = Query(None, max_length=200),
+              user: CurrentUser = Depends(admin_only)) -> dict:
+    """Журнал аудита от новых записей к старым. before – номер последней показанной записи,
+    group – начала названий действий через запятую («auth.,user.»)."""
+    where, args = [], []
+    if before:
+        where.append("id < %s")
+        args.append(before)
+    if login:
+        where.append("user_login = %s")
+        args.append(login)
+    if group:
+        where.append("action like any (%s)")
+        args.append([prefix.replace("%", "").replace("_", "\\_") + "%" for prefix in group.split(",") if prefix])
+    clause = ("where " + " and ".join(where)) if where else ""
     with connection("admin") as conn:
-        return conn.execute(
-            """select id, occurred_at, user_login, action, object_type, object_id, details, client_ip
-                 from app.audit_log order by occurred_at desc, id desc limit %s""",
-            (limit,),
-        ).fetchall()
+        rows = conn.execute(
+            f"""select id, occurred_at, user_login, action, object_type, object_id, details, client_ip
+                  from app.audit_log {clause} order by id desc limit %s""", (*args, limit + 1)).fetchall()
+        logins = [r["user_login"] for r in conn.execute(
+            "select distinct user_login from app.audit_log where user_login is not null order by 1")]
+    return {"rows": rows[:limit], "has_more": len(rows) > limit, "logins": logins}
 
 
 @router.get("/settings")

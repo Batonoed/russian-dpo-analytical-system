@@ -1,4 +1,4 @@
-"""Резервное копирование и восстановление базы (администратор).
+"""Резервное копирование и восстановление базы (администратор), в том числе по расписанию.
 
 Копия делается pg_dump из поставки, поэтому версии утилиты и сервера совпадают. Сырые файлы в копию не входят.
 Перед восстановлением снимается страховочная копия, при сбое база возвращается к ней.
@@ -8,9 +8,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import subprocess
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import psycopg
@@ -26,6 +27,10 @@ from dpo_monitor.settings import get_settings
 log = logging.getLogger(__name__)
 
 SUFFIX = ".dump"
+AUTO_LOGIN = "расписание"
+AUTO_DEFAULT = {"enabled": False, "every_days": 7, "keep": 3}
+# Автоматическая копия не снимается, если после неё на диске останется меньше
+FREE_RESERVE = 5 * 1024 ** 3
 
 _job: dict | None = None
 _lock = threading.Lock()
@@ -93,7 +98,7 @@ def list_backups() -> list[dict]:
         items.append({"name": path.name, "size": stat.st_size,
                       "created_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc),
                       "version": meta.get("version"), "note": meta.get("note"), "database": meta.get("database"),
-                      "known": bool(meta)})
+                      "auto": bool(meta.get("auto")), "known": bool(meta)})
     return sorted(items, key=lambda item: item["created_at"], reverse=True)
 
 
@@ -137,7 +142,7 @@ def _connection_args() -> list[str]:
     return ["--host", "127.0.0.1", "--port", str(pg.port), "--username", SUPERUSER, "--no-password"]
 
 
-def _create_dump(note: str | None, login: str) -> Path:
+def _create_dump(note: str | None, login: str, auto: bool = False) -> Path:
     database = get_settings().database.name
     path = backups_dir() / f"dpo-analytics-{datetime.now():%Y%m%d-%H%M%S}{SUFFIX}"
     part = path.with_suffix(".part")
@@ -147,7 +152,7 @@ def _create_dump(note: str | None, login: str) -> Path:
     part.replace(path)
     _meta_path(path).write_text(json.dumps(
         {"created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "version": __version__,
-         "database": database, "note": note, "created_by": login}, ensure_ascii=False, indent=1), encoding="utf-8")
+         "database": database, "note": note, "created_by": login, "auto": auto}, ensure_ascii=False, indent=1), encoding="utf-8")
     return path
 
 
@@ -186,16 +191,55 @@ def _audit(action: str, login: str, details: dict) -> None:
         log.exception("Действие %s не записано в журнал аудита", action)
 
 
-def start_backup(note: str | None, login: str) -> None:
+def auto_settings() -> dict:
+    """Расписание автоматических копий из app.settings."""
+    with pool.connection("auth") as conn:
+        row = conn.execute("select value from app.settings where key = 'backup.auto'").fetchone()
+    return AUTO_DEFAULT | (row["value"] if row else {})
+
+
+def auto_due(settings: dict, items: list[dict], now: datetime) -> bool:
+    """Пора ли снимать копию. Ручная копия тоже отодвигает срок, вторая подряд не нужна."""
+    if not settings["enabled"]:
+        return False
+    last = max((item["created_at"] for item in items), default=None)
+    return last is None or now - last >= timedelta(days=settings["every_days"])
+
+
+def auto_expired(items: list[dict], keep: int) -> list[str]:
+    """Автоматические копии сверх последних keep. Ручные и страховочные копии не удаляются никогда."""
+    auto = sorted((item for item in items if item["auto"]), key=lambda item: item["created_at"], reverse=True)
+    return [item["name"] for item in auto[keep:]]
+
+
+def check_auto() -> bool:
+    """Снимает копию по расписанию. Возвращает, запущена ли она."""
+    settings, items = auto_settings(), list_backups()
+    if busy() or not auto_due(settings, items, datetime.now(timezone.utc)):
+        return False
+    expected = max((item["size"] for item in items[:3]), default=0)
+    free = shutil.disk_usage(backups_dir()).free
+    if free - expected < FREE_RESERVE:
+        log.warning("Автоматическая копия не снята, на диске свободно %.1f ГБ", free / 1024 ** 3)
+        return False
+    start_backup("Автоматическая копия", AUTO_LOGIN, keep=settings["keep"])
+    return True
+
+
+def start_backup(note: str | None, login: str, keep: int | None = None) -> None:
+    """keep задан у автоматической копии: сколько последних автоматических копий оставить."""
     _start_job("backup", login)
 
     def worker() -> None:
         try:
             _progress("Снимается копия базы данных")
-            path = _create_dump(note, login)
+            path = _create_dump(note, login, auto=keep is not None)
             size_mb = path.stat().st_size / 1024 / 1024
             _finish("success", f"Копия создана, размер {size_mb:,.0f} МБ".replace(",", " "), path.name)
             _audit("backup.created", login, {"name": path.name, "size": path.stat().st_size, "note": note})
+            for name in auto_expired(list_backups(), keep) if keep is not None else []:
+                delete(name)
+                _audit("backup.deleted", login, {"name": name, "note": "Старая автоматическая копия"})
         except Exception as exc:  # noqa: BLE001
             log.exception("Копия не создана")
             _finish("failed", str(exc) if isinstance(exc, BackupError) else "Копия не создана, подробности в журнале")

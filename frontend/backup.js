@@ -1,17 +1,22 @@
 // Вкладка администратора «Резервные копии».
 import { ref, reactive, computed, onMounted, onUnmounted } from '/static/vendor/vue.esm-browser.prod.js';
+import { decimal } from '/static/charts.js';
 import { api, formatDateTime } from '/static/api.js';
+import { ask } from '/static/ui.js';
 
 function size(bytes) {
   if (bytes === null || bytes === undefined) return '–';
   const mb = bytes / 1024 / 1024;
-  return mb >= 1024 ? (mb / 1024).toFixed(1).replace('.', ',') + ' ГБ' : Math.round(mb).toLocaleString('ru-RU') + ' МБ';
+  return mb >= 1024 ? decimal((mb / 1024).toFixed(1)) + ' ГБ' : Math.round(mb).toLocaleString('ru-RU') + ' МБ';
 }
 
 export const BackupTab = {
   setup() {
     const data = ref({ items: [], job: null, directory: '', database_size: null });
     const form = reactive({ note: '' });
+    const auto = reactive({ enabled: false, every_days: 7, keep: 3 });
+    const autoNotice = ref('');
+    let autoLoaded = false;  // опрос состояния не сбрасывает несохранённый выбор
     const error = ref('');
     const notice = ref('');
     const unreachable = ref(false);
@@ -22,6 +27,7 @@ export const BackupTab = {
         data.value = await api('GET', '/api/admin/backups');
         unreachable.value = false;
         error.value = '';
+        if (!autoLoaded) { Object.assign(auto, data.value.auto); autoLoaded = true; }
       } catch (e) {
         // Во время восстановления база недоступна, опрос продолжается
         if (running.value) unreachable.value = true; else error.value = e.message;
@@ -43,9 +49,19 @@ export const BackupTab = {
         await load();
       } catch (e) { error.value = e.message; }
     }
+    async function saveAuto() {
+      error.value = ''; autoNotice.value = '';
+      try {
+        await api('PUT', '/api/admin/backups/auto', { ...auto });
+        autoNotice.value = auto.enabled ? 'Автоматические копии включены.' : 'Автоматические копии выключены.';
+      } catch (e) { error.value = e.message; }
+    }
     async function restore(item) {
       error.value = ''; notice.value = '';
-      if (!confirm(`Восстановить данные из копии ${item.name}?\n\nТекущие данные будут заменены. Перед восстановлением система сама снимет копию текущего состояния. Загрузки остановятся, интерфейс на несколько минут станет недоступен.`)) return;
+      if (!(await ask({ title: 'Восстановить данные из копии?', danger: true, action: 'Восстановить',
+        text: `${item.name}
+
+Текущие данные будут заменены. Перед этим система сама сохранит их копию. Загрузки остановятся, интерфейс на несколько минут станет недоступен.` }))) return;
       try {
         await api('POST', `/api/admin/backups/${encodeURIComponent(item.name)}/restore`);
         await load();
@@ -53,7 +69,9 @@ export const BackupTab = {
     }
     async function remove(item) {
       error.value = ''; notice.value = '';
-      if (!confirm(`Удалить копию ${item.name}? Файл будет удалён с диска.`)) return;
+      if (!(await ask({ title: 'Удалить копию?', text: `${item.name}
+
+Файл будет удалён с диска.`, action: 'Удалить', danger: true }))) return;
       try {
         await api('DELETE', `/api/admin/backups/${encodeURIComponent(item.name)}`);
         notice.value = 'Копия удалена';
@@ -62,7 +80,7 @@ export const BackupTab = {
     }
     onMounted(load);
     onUnmounted(() => clearTimeout(timer));
-    return { data, form, error, notice, unreachable, job, running, load, create, restore, remove, size, formatDateTime };
+    return { data, form, auto, autoNotice, saveAuto, error, notice, unreachable, job, running, load, create, restore, remove, size, formatDateTime };
   },
   template: `
     <section>
@@ -76,6 +94,16 @@ export const BackupTab = {
         <div class="buttons"><button class="primary" :disabled="running" @click="create">Создать копию</button></div>
         <p class="hint">Размер базы {{ size(data.database_size) }}, копия в несколько раз меньше.</p>
       </div>
+
+      <form class="card form-grid" @submit.prevent="saveAuto">
+        <h3>Автоматические копии</h3>
+        <label class="checkbox"><input type="checkbox" v-model="auto.enabled"> Снимать копии по расписанию, пока программа открыта</label>
+        <label>Как часто<select v-model.number="auto.every_days" :disabled="!auto.enabled"><option :value="1">каждый день</option><option :value="7">раз в неделю</option><option :value="30">раз в месяц</option></select></label>
+        <label>Хранить последних<select v-model.number="auto.keep" :disabled="!auto.enabled"><option v-for="n in [1, 2, 3, 5, 10]" :key="n" :value="n">{{ n }}</option></select></label>
+        <div class="buttons"><button class="primary">Сохранить</button></div>
+        <p class="hint">Удаляются только старые автоматические копии, созданные вручную остаются.</p>
+        <p v-if="autoNotice" class="notice">{{ autoNotice }}</p>
+      </form>
 
       <p v-if="unreachable" class="notice">Идёт восстановление. База в это время недоступна, интерфейс вернётся сам через несколько минут.</p>
       <div v-else-if="job" class="card">
@@ -91,7 +119,7 @@ export const BackupTab = {
           <tbody>
             <tr v-for="item in data.items" :key="item.name">
               <td class="nowrap">{{ item.name }}</td>
-              <td>{{ size(item.size) }}</td>
+              <td class="nowrap">{{ size(item.size) }}</td>
               <td class="nowrap">{{ formatDateTime(item.created_at) }}</td>
               <td>{{ item.version || '–' }}</td>
               <td class="details">{{ item.note || (item.known ? '' : 'файл добавлен в папку вручную') }}</td>
@@ -101,7 +129,7 @@ export const BackupTab = {
                 <button class="danger" :disabled="running" @click="remove(item)">Удалить</button>
               </td>
             </tr>
-            <tr v-if="!data.items.length"><td colspan="6" class="muted">Копий пока нет</td></tr>
+            <tr v-if="!data.items.length"><td colspan="6" class="muted empty">Копий пока нет</td></tr>
           </tbody>
         </table>
       </div>

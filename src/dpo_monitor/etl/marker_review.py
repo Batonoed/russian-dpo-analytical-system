@@ -29,7 +29,7 @@ BASE = """
    where v.duplicate_of is null and coalesce(s.requirements, s.duty, s.qualification) is not null
      and not (v.vacancy_id = any(%(exclude)s))
 """
-NEAR_COND = f"concat_ws(' ', s.requirements, s.duty, s.qualification) ~* '{NEAR}'"
+NEAR_COND = f"mart.fold_case(concat_ws(' ', s.requirements, s.duty, s.qualification)) ~ '{NEAR}'"
 
 
 def mask_contacts(text: str | None, limit: int = 2000) -> str:

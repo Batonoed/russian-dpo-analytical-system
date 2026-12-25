@@ -9,6 +9,10 @@ from __future__ import annotations
 import re
 
 RULES_VERSION = "2026-12-23"
+# Проверка признака «требуется ДПО» ручной разметкой (docs/research/dpo_marker_validation), интервалы 95 %.
+# Показывается на дашборде, только пока версия совпадает со словарём
+RULES_QUALITY = {"version": "2026-12-23", "labelled": 240, "precision": 0.956, "precision_ci": [0.902, 0.994],
+                 "recall": 0.962, "recall_ci": [0.934, 0.987]}
 
 _I = re.I
 

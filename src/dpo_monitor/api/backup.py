@@ -1,8 +1,11 @@
 """API резервного копирования (администратор). Операции идут в фоновом потоке, интерфейс опрашивает состояние."""
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse
+from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from dpo_monitor import backup
@@ -17,6 +20,12 @@ class NewBackup(BaseModel):
     note: str | None = Field(default=None, max_length=200)
 
 
+class AutoBackup(BaseModel):
+    enabled: bool
+    every_days: Literal[1, 7, 30] = 7
+    keep: int = Field(default=3, ge=1, le=10)
+
+
 def _error(exc: backup.BackupError) -> HTTPException:
     return HTTPException(status.HTTP_409_CONFLICT, str(exc))
 
@@ -24,7 +33,18 @@ def _error(exc: backup.BackupError) -> HTTPException:
 @router.get("")
 def list_backups(user: CurrentUser = Depends(admin_only)) -> dict:
     return {"items": backup.list_backups(), "job": backup.job(), "directory": str(backup.backups_dir()),
-            "database_size": backup.database_size()}
+            "database_size": backup.database_size(), "auto": backup.auto_settings()}
+
+
+@router.put("/auto")
+def set_auto_backup(body: AutoBackup, request: Request, user: CurrentUser = Depends(admin_only)) -> dict:
+    """Расписание автоматических копий. Действует сразу, проверка раз в час."""
+    value = body.model_dump()
+    with connection("admin") as conn:
+        conn.execute("update app.settings set value = %s, updated_at = now(), updated_by = %s where key = 'backup.auto'",
+                     (Jsonb(value), user.id))
+        audit(conn, request, user, "settings.updated", "setting", "backup.auto", value)
+    return {"auto": value}
 
 
 @router.post("", status_code=status.HTTP_202_ACCEPTED)

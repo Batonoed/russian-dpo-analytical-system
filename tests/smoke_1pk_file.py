@@ -80,7 +80,7 @@ years = eng.get("/api/etl/sources/minobr_1pk/years").json()
 check("свод виден в годах на вкладке «Источники»", YEAR in [y["year"] for y in years["loaded"]])
 admin = httpx.Client(base_url=BASE, headers=H, timeout=60)
 if admin.post("/api/auth/login", json={"login": "chief", "password": "Admin12345"}).status_code == 200:
-    audit = admin.get("/api/admin/audit").json()
+    audit = admin.get("/api/admin/audit").json()["rows"]
     items = audit["items"] if isinstance(audit, dict) else audit
     check("загрузка из файла записана в журнал аудита",
           any(a.get("action") == "run.started" and "upload" in str(a.get("details")) for a in items))

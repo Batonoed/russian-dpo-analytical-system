@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from dpo_monitor.api.deps import CurrentUser, audit, require_role
 from dpo_monitor.api.etl import run_title
 from dpo_monitor.db.pool import connection
-from dpo_monitor.etl.runner import run_quality_and_marts
+from dpo_monitor.etl.runner import marts_refresher, run_quality_and_marts
 
 router = APIRouter(prefix="/api/quality", tags=["quality"])
 methodist = require_role("methodist")
@@ -28,6 +28,10 @@ CAUSE_JOIN = """
       join meta.quality_rules r on r.code = q.rule_code
       left join core.vacancies v on q.object_table = 'core.vacancies' and v.vacancy_id = q.record_key ->> 'vacancy_id'"""
 CAUSE = "meta.quarantine_cause(q.object_table, r.params ->> 'kind', q.record_key, coalesce(v.employer_inn, v.employer_name))"
+# Годы бланка, к которому относится соотношение. У разных редакций названия правил совпадают
+FORM_YEARS = """(select case when f.valid_from_year = f.valid_to_year then f.valid_from_year::text
+                             else f.valid_from_year || '–' || coalesce(f.valid_to_year::text, 'сейчас') end
+                   from core.form_versions f where f.id = ({rule}.params ->> 'version_id')::bigint)"""
 UNITS = {"rows_sum": "графа", "row_le": "графа", "cols_sum": "строка", "col_le": "строка"}
 # Расхождение в долях от большего из итога и суммы слагаемых (контрольные соотношения и сверки 1-ПК)
 SHARE = """abs(q.deviation) / nullif(greatest(abs((q.record_snapshot ->> 'total')::numeric),
@@ -120,7 +124,8 @@ def list_rules(check_type: str | None = None, origin: str | None = None, user: C
     clause = ("where " + " and ".join(where)) if where else ""
     with connection(role) as conn:
         rules = conn.execute(
-            f"""select q.code, q.name, q.check_type, q.target_object, q.description, q.severity, q.origin, q.params,
+            f"""select q.code, q.name, {FORM_YEARS.format(rule="q")} as form_years, q.check_type, q.target_object,
+                       q.description, q.severity, q.origin, q.params,
                        q.creates_quarantine, q.is_enabled,
                        r.status as last_status, r.checked_count, r.failed_count, r.measured_value, r.details, r.checked_at,
                        (select count(*) from meta.quarantine z where z.rule_code = q.code and z.status in ('new', 'in_review')) as open_quarantine,
@@ -184,7 +189,7 @@ def add_exception(code: str, body: RuleException, request: Request, user: Curren
     except psycopg.Error as exc:
         raise _db_error(exc) from exc
     if closed:
-        _refresh_marts_quietly()
+        marts_refresher.request()
     return {"ok": True, "closed": closed, "unit": unit}
 
 
@@ -211,7 +216,8 @@ def drop_exception(code: str, index: int, request: Request, user: CurrentUser = 
 def rule_results(code: str, limit: int = Query(30, ge=1, le=200), user: CurrentUser = Depends(readers)) -> list[dict]:
     with connection(user.role) as conn:
         return conn.execute(
-            """select r.checked_at, r.status, r.checked_count, r.failed_count, r.measured_value, r.details, q.load_run_id
+            """select r.checked_at, r.status, r.checked_count, r.failed_count, r.measured_value, r.details, q.load_run_id,
+                      q.started_by is not null as manual
                  from meta.quality_results r join meta.quality_runs q on q.id = r.quality_run_id
                 where r.rule_code = %s order by r.checked_at desc, r.id desc limit %s""",
             (code, limit),
@@ -280,7 +286,8 @@ def list_quarantine(state: str | None = Query(None, alias="status"), rule: str |
     with connection("methodist") as conn:
         found = conn.execute(f"select count(*) as n {CAUSE_JOIN} {clause}", args).fetchone()["n"]
         items = conn.execute(
-            f"""select q.id, q.rule_code, r.name as rule_name, r.check_type, q.object_table, q.record_key, q.problem, q.deviation,
+            f"""select q.id, q.rule_code, r.name as rule_name, {FORM_YEARS.format(rule="r")} as form_years, r.check_type,
+                       q.object_table, q.record_key, q.problem, q.deviation,
                        round({SHARE}, 6)::float8 as deviation_share,
                        q.status, q.created_at, q.updated_at, a.login as assigned_to, d.login as decision_by, q.decision_at
                   {CAUSE_JOIN}
@@ -293,9 +300,11 @@ def list_quarantine(state: str | None = Query(None, alias="status"), rule: str |
         ).fetchall()
         counts = conn.execute("select status, count(*) as n from meta.quarantine group by status").fetchall()
         rules = conn.execute(
-            """select q.rule_code as code, r.name, count(*) filter (where q.status in ('new', 'in_review')) as open, count(*) as total
-                 from meta.quarantine q join meta.quality_rules r on r.code = q.rule_code
-                group by q.rule_code, r.name order by open desc, total desc""").fetchall()
+            f"""select r.code, r.name, {FORM_YEARS.format(rule="r")} as form_years, z.open, z.total
+                  from (select rule_code, count(*) filter (where status in ('new', 'in_review')) as open, count(*) as total
+                          from meta.quarantine group by 1) z
+                  join meta.quality_rules r on r.code = z.rule_code
+                 order by z.open desc, z.total desc""").fetchall()
         years = [r["year"] for r in conn.execute(
             """select distinct (record_key ->> 'year')::integer as year from meta.quarantine
                 where record_key ? 'year' and status in ('new', 'in_review') order by 1 desc""").fetchall()]
@@ -324,7 +333,7 @@ def decide_filter(body: FilterDecision, request: Request, user: CurrentUser = De
     except psycopg.Error as exc:
         raise _db_error(exc) from exc
     if body.action in ("accept", "reject"):
-        _refresh_marts_quietly()
+        marts_refresher.request()
     return {"ok": True, "updated": done}
 
 
@@ -336,7 +345,8 @@ def quarantine_groups(state: str = Query("open", alias="status"), limit: int = Q
     with connection("methodist") as conn:
         groups = conn.execute(
             f"""with base as (
-                    select q.id, q.rule_code, r.name as rule_name, r.check_type, r.origin, r.params, q.object_table,
+                    select q.id, q.rule_code, r.name as rule_name, {FORM_YEARS.format(rule="r")} as form_years,
+                           r.check_type, r.origin, r.params, q.object_table,
                            q.status, q.problem, q.deviation, q.created_at, q.record_key, {CAUSE} as cause,
                            case when q.object_table = 'core.vacancies' then coalesce(v.employer_name, 'индивидуальный предприниматель')
                                 when q.object_table = 'core.form_1pk_values' then label.caption end as cause_label
@@ -355,7 +365,8 @@ def quarantine_groups(state: str = Query("open", alias="status"), limit: int = Q
                                            order by f.version_id desc limit 1) end as caption) label
                          on q.object_table = 'core.form_1pk_values'
                     where true {open_only})
-                select rule_code, cause, max(rule_name) as rule_name, max(check_type) as check_type, max(origin) as origin,
+                select rule_code, cause, max(rule_name) as rule_name, max(form_years) as form_years,
+                       max(check_type) as check_type, max(origin) as origin,
                        max(object_table) as object_table, max(cause_label) as cause_label, max(params ->> 'kind') as kind,
                        max(params ->> 'expression') as expression,
                        count(*) filter (where status in ('new', 'in_review')) as open, count(*) as total,
@@ -399,7 +410,7 @@ def decide_group(body: GroupDecision, request: Request, user: CurrentUser = Depe
     except psycopg.Error as exc:
         raise _db_error(exc) from exc
     if body.action in ("accept", "reject"):
-        _refresh_marts_quietly()
+        marts_refresher.request()
     return {"ok": True, "updated": done}
 
 
@@ -479,7 +490,7 @@ def decide(item_id: int, body: Decision, request: Request, user: CurrentUser = D
     except psycopg.Error as exc:
         raise _db_error(exc) from exc
     if body.action in ("accept", "correct", "reject"):
-        _refresh_marts_quietly()
+        marts_refresher.request()
     return {"ok": True, "status": row["status"]}
 
 
@@ -497,19 +508,8 @@ def decide_bulk(body: BulkDecision, request: Request, user: CurrentUser = Depend
     except psycopg.Error as exc:
         raise _db_error(exc) from exc
     if body.action in ("accept", "reject"):
-        _refresh_marts_quietly()
+        marts_refresher.request()
     return {"ok": True, "updated": done}
-
-
-def _refresh_marts_quietly() -> None:
-    """Решение меняет действующие данные, поэтому витрины пересчитываются."""
-    import logging
-
-    try:
-        with connection("etl") as conn:
-            conn.execute("call mart.refresh_all()")
-    except Exception:  # noqa: BLE001
-        logging.getLogger(__name__).exception("Витрины не пересчитаны после решения по карантину")
 
 
 @router.get("/form-versions")

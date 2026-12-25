@@ -1,6 +1,7 @@
 // Окно «Скачать вручную». Свод 1-ПК из файла, когда сайт Минобрнауки не отдаёт данные.
 // Принимается свод только того года, на котором остановилась загрузка или который выбран в блоке «Своды 1-ПК по годам».
 import { ref, computed } from '/static/vendor/vue.esm-browser.prod.js';
+import { decimal } from '/static/charts.js';
 
 const PAGE_URL = 'https://minobrnauki.gov.ru/action/stat/added/';
 
@@ -51,7 +52,7 @@ export const PkUploadDialog = {
         busy.value = false;
       }
     }
-    const size = computed(() => file.value ? (file.value.size / 1048576).toFixed(1).replace('.', ',') + ' МБ' : '');
+    const size = computed(() => file.value ? decimal((file.value.size / 1048576).toFixed(1)) + ' МБ' : '');
     return { file, over, busy, error, expected, accept, pick, drop, upload, size, PAGE_URL };
   },
   template: `

@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import logging
+import re
 
-from fastapi import Depends, FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from dpo_monitor import __version__, paths
 from dpo_monitor.api import admin, auth, backup, dashboards, data, etl, forecast, guest, marker_review, pk, quality
 from dpo_monitor.api.deps import csrf_protect
+from dpo_monitor.api.translate import english_module
 
 log = logging.getLogger(__name__)
 
@@ -55,6 +57,14 @@ def create_app() -> FastAPI:
         return response
 
     frontend = paths.frontend_dir()
+
+    @app.get("/static/en/{name}", include_in_schema=False)
+    def english(name: str) -> Response:
+        source = english_module(frontend, name) if re.fullmatch(r"[\w-]+\.js", name) else None
+        if source is None:
+            raise HTTPException(404, "Файл не найден")
+        return Response(source, media_type="text/javascript; charset=utf-8")
+
     app.mount("/static", StaticFiles(directory=frontend), name="static")
 
     @app.get("/", include_in_schema=False)

@@ -260,6 +260,10 @@ class Source(ABC):
     data_format: str
     update_frequency: str
     default_schedule: str | None = None  # cron из пяти полей
+    # Какие проверки качества зависят от источника: vacancies, pk или light (актуальность, ставка, рынок труда)
+    quality_scope: str = "light"
+    # Хватает ли после загрузки лёгких витрин mart.refresh_reference
+    light_marts: bool = True
 
     def validate_params(self, params: dict) -> None:
         """Проверка параметров ручного запуска до постановки в очередь, при ошибке RunParamsError."""

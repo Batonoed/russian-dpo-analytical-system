@@ -15,6 +15,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import psutil
+
 from dpo_monitor import paths
 
 log = logging.getLogger(__name__)
@@ -76,6 +78,15 @@ def find_free_port(preferred: int, attempts: int = 50) -> int:
         if _port_is_free(port):
             return port
     raise EmbeddedPostgresError(f"Нет свободного порта в диапазоне {preferred}–{preferred + attempts}")
+
+
+def server_options(memory: int) -> list[str]:
+    """Настройки сервера под размер памяти компьютера, в байтах. Значения PostgreSQL по умолчанию рассчитаны на
+    минимальный компьютер: пересчёт витрин читал таблицу вакансий с диска и сбрасывал журнал каждые несколько секунд."""
+    mb = 1024 ** 2
+    shared = max(128, min(512, memory // 16 // mb))
+    return [f"shared_buffers={shared}MB", f"effective_cache_size={max(512, memory // 4 // mb)}MB", "work_mem=16MB",
+            "maintenance_work_mem=256MB", "max_wal_size=2GB", "checkpoint_timeout=15min", "random_page_cost=1.1"]
 
 
 class EmbeddedPostgres:
@@ -159,10 +170,19 @@ class EmbeddedPostgres:
             return self.port
         self.port = find_free_port(self.preferred_port)
         log.info("Запуск PostgreSQL на 127.0.0.1:%s", self.port)
-        self._run([self._bin("pg_ctl"), "-D", str(self.data_dir), "-l", str(self.log_file),
-                   "-o", f"-p {self.port} -h 127.0.0.1", "-w", "-t", "60", "start"])
+        try:
+            self._start_server(server_options(psutil.virtual_memory().total))
+        except EmbeddedPostgresError:
+            # Памяти может не хватить другим программам, тогда хватит и настроек PostgreSQL по умолчанию
+            log.warning("Сервер не запустился с настройками под память компьютера, запуск с настройками по умолчанию")
+            self._start_server([])
         self.state_file.write_text(json.dumps({"port": self.port}), encoding="utf-8")
         return self.port
+
+    def _start_server(self, options: list[str]) -> None:
+        settings = "".join(f" -c {option}" for option in options)
+        self._run([self._bin("pg_ctl"), "-D", str(self.data_dir), "-l", str(self.log_file),
+                   "-o", f"-p {self.port} -h 127.0.0.1{settings}", "-w", "-t", "60", "start"])
 
     def stop(self) -> None:
         if self.data_dir.exists() and self.is_running():

@@ -1,7 +1,8 @@
 // Вкладка методиста «Проверка словаря», слепая разметка выборки вакансий.
 import { ref, reactive, computed, onMounted, onUnmounted } from '/static/vendor/vue.esm-browser.prod.js';
+import { decimal } from '/static/charts.js';
 import { api, formatDateTime } from '/static/api.js';
-import { Help } from '/static/ui.js';
+import { Help, ask } from '/static/ui.js';
 
 const LABELS = [
   { code: 'dpo', title: 'ДПО', key: '1' },
@@ -30,7 +31,7 @@ const METRICS = [
 ];
 
 function pct(value) {
-  return value === null || value === undefined || Number.isNaN(value) ? '–' : (value * 100).toFixed(1).replace('.', ',') + ' %';
+  return value === null || value === undefined || Number.isNaN(value) ? '–' : decimal((value * 100).toFixed(1)) + ' %';
 }
 function interval(pair) {
   return pair ? `${pct(pair[0])} … ${pct(pair[1])}` : '–';
@@ -73,16 +74,19 @@ export const MarkerReviewTab = {
       } catch (e) { error.value = e.message; } finally { busy.value = false; }
     }
     async function startLabeling() {
-      labeling.value = true; feedback.value = null;
+      labeling.value = true; feedback.value = null; previous.value = null;
       await nextItem();
     }
-    async function nextItem() {
+    // Без номера – следующая неразмеченная вакансия, с номером – уже размеченная, чтобы исправить метку
+    async function nextItem(id = null) {
       error.value = '';
       try {
-        const r = await api('GET', `/api/quality/marker-reviews/${opened.value.id}/next`);
-        item.value = r.item; progress.value = r.progress; form.comment = '';
+        const r = await api('GET', `/api/quality/marker-reviews/${opened.value.id}/next` + (id ? `?item_id=${id}` : ''));
+        item.value = r.item; progress.value = r.progress; form.comment = r.item?.comment || '';
       } catch (e) { error.value = e.message; }
     }
+    const previous = ref(null);
+    function fixPrevious() { const id = previous.value; previous.value = null; feedback.value = null; nextItem(id); }
     async function label(code) {
       if (!item.value || busy.value) return;
       busy.value = true; error.value = '';
@@ -92,12 +96,13 @@ export const MarkerReviewTab = {
         progress.value = r.progress;
         feedback.value = { agreed: r.agreed, decision: r.decision, dpo: r.dpo_markers, training: r.training_markers,
                            mine: LABELS.find(l => l.code === code).title };
+        previous.value = item.value.id;
         await nextItem();
       } catch (e) { error.value = e.message; } finally { busy.value = false; }
     }
     async function finish() {
       error.value = ''; notice.value = '';
-      if (!confirm('Завершить раунд? Итог будет заморожен и дальше не пересчитывается.')) return;
+      if (!(await ask({ title: 'Завершить раунд?', text: 'Итог будет заморожен, метки после этого не меняются.', action: 'Завершить' }))) return;
       try {
         await api('POST', `/api/quality/marker-reviews/${opened.value.id}/finish`, { note: form.note || null });
         notice.value = 'Раунд завершён, итог сохранён.';
@@ -123,12 +128,12 @@ export const MarkerReviewTab = {
     });
     const share = computed(() => progress.value.total ? Math.round(progress.value.labelled / progress.value.total * 100) : 0);
     return { rounds, opened, item, progress, feedback, form, labeling, busy, guideOpen, error, notice,
-             load, open, create, startLabeling, label, finish, decisionText, share,
+             load, open, create, startLabeling, label, finish, previous, fixPrevious, decisionText, share,
              LABELS, GUIDE, METRICS, pct, interval, formatDateTime };
   },
   template: `
     <section>
-      <div class="section-head"><h2>Проверка словаря признаков<Help text="Признаки «требуется ДПО» и «требуется профобучение или допуск» система находит по словарю. Насколько он прав, показывает ручная разметка случайной выборки вакансий. Выборка стратифицированная: вакансии с каждым маркером, пограничные и случайные без признаков, поэтому оценка переносится на все вакансии с весами слоёв. Разметка слепая, решение словаря видно только после вашей метки." /></h2><button @click="load">Обновить</button></div>
+      <div class="section-head"><h2>Проверка словаря признаков<Help text="Признаки «требуется ДПО» и «требуется профобучение или допуск» система находит по словарю. Насколько он прав, показывает ручная разметка случайной выборки вакансий. Выборка стратифицированная. В неё входят вакансии с каждым маркером, пограничные и случайные без признаков, поэтому оценка переносится на все вакансии с весами слоёв. Разметка слепая, решение словаря видно только после вашей метки." /></h2><button @click="load">Обновить</button></div>
       <p class="hint">Слепая проверка словаря на случайной выборке.</p>
       <p v-if="error" class="error">{{ error }}</p>
       <p v-if="notice" class="notice">{{ notice }}</p>
@@ -156,7 +161,7 @@ export const MarkerReviewTab = {
               <td><span class="status" :class="r.status === 'done' ? 'st-success' : 'st-running'">{{ r.status === 'done' ? 'Завершён' : 'Идёт разметка' }}</span></td>
               <td class="nowrap">{{ formatDateTime(r.created_at) }}</td>
             </tr>
-            <tr v-if="!rounds.length"><td colspan="7" class="muted">Проверок ещё не было</td></tr>
+            <tr v-if="!rounds.length"><td colspan="7" class="muted empty">Проверок ещё не было</td></tr>
           </tbody>
         </table>
       </div>
@@ -164,15 +169,17 @@ export const MarkerReviewTab = {
       <div v-if="opened" class="card">
         <div class="section-head"><h3>{{ opened.name }}</h3>
           <div class="buttons">
-            <button v-if="opened.status !== 'done'" class="primary" @click="labeling ? finish() : startLabeling()">{{ labeling ? 'Завершить раунд' : 'Размечать' }}</button>
+            <button v-if="opened.status !== 'done'" :class="{ primary: !labeling || progress.labelled === progress.total }" @click="labeling ? finish() : startLabeling()">{{ !labeling ? 'Размечать' : progress.labelled === progress.total ? 'Завершить раунд' : 'Завершить досрочно' }}</button>
             <button @click="opened = null; labeling = false">Закрыть</button>
           </div>
         </div>
         <p>Размечено {{ progress.labelled }} из {{ progress.total }} ({{ share }} %).<Help :text="'Словарь версии ' + opened.rules_version + ', размер совокупности ' + (opened.summary.population || 0).toLocaleString('ru-RU') + '.'" /></p>
 
         <div v-if="labeling && item" class="card">
-          <div class="section-head"><h3>Строка {{ item.position }} из {{ progress.total }}</h3>
-            <button @click="guideOpen = !guideOpen">{{ guideOpen ? 'Скрыть правила' : 'Правила разметки' }}</button></div>
+          <progress class="review-progress" :value="progress.labelled" :max="progress.total" :aria-label="'Размечено ' + share + ' %'"></progress>
+          <div class="section-head"><h3>Вакансия {{ item.position }} из {{ progress.total }}</h3>
+            <div class="buttons"><button v-if="previous" @click="fixPrevious">← Исправить предыдущую</button>
+              <button @click="guideOpen = !guideOpen">{{ guideOpen ? 'Скрыть правила' : 'Правила разметки' }}</button></div></div>
           <dl v-if="guideOpen" class="props">
             <template v-for="g in GUIDE" :key="g[0]"><dt>{{ g[0] }}</dt><dd>{{ g[1] }}</dd></template>
           </dl>
@@ -181,16 +188,16 @@ export const MarkerReviewTab = {
             <dt>Должность</dt><dd>{{ item.job_name }}</dd>
             <dt v-if="item.specialisation">Сфера деятельности</dt><dd v-if="item.specialisation">{{ item.specialisation }}</dd>
             <dt v-if="item.territory">Территория</dt><dd v-if="item.territory">{{ item.territory }}</dd>
-            <dt v-if="item.requirements">Требования к кандидату</dt><dd v-if="item.requirements" class="details">{{ item.requirements }}</dd>
-            <dt v-if="item.qualification">Квалификация</dt><dd v-if="item.qualification" class="details">{{ item.qualification }}</dd>
-            <dt v-if="item.duty">Обязанности</dt><dd v-if="item.duty" class="details">{{ item.duty }}</dd>
+            <dt v-if="item.requirements">Требования к кандидату</dt><dd v-if="item.requirements" class="review-text">{{ item.requirements }}</dd>
+            <dt v-if="item.qualification">Квалификация</dt><dd v-if="item.qualification" class="review-text">{{ item.qualification }}</dd>
+            <dt v-if="item.duty">Обязанности</dt><dd v-if="item.duty" class="review-text">{{ item.duty }}</dd>
           </dl>
           <form class="form-grid" @submit.prevent>
             <label style="grid-column: 1 / -1">Комментарий, если нужен<input v-model="form.comment" placeholder="например, почему неясно"></label>
             <div class="buttons">
-              <button v-for="l in LABELS" :key="l.code" :class="{ primary: l.code === 'dpo' }" :disabled="busy" @click="label(l.code)">{{ l.title }} ({{ l.key }})</button>
+              <button v-for="l in LABELS" :key="l.code" :class="{ primary: item.label === l.code }" :disabled="busy" @click="label(l.code)"><kbd>{{ l.key }}</kbd> {{ l.title }}</button>
             </div>
-            <p class="hint">Метки: клавиши 1–4.</p>
+            <p class="hint">{{ item.label ? 'Выделена ваша прежняя метка. ' : '' }}Метку можно поставить клавишей с её цифрой.</p>
           </form>
         </div>
         <p v-else-if="labeling" class="notice">Все строки выборки размечены. Завершите раунд, чтобы заморозить итог.</p>

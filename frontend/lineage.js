@@ -2,6 +2,8 @@
 import { ref, computed, onMounted, nextTick, watch } from '/static/vendor/vue.esm-browser.prod.js';
 import { api, formatDateTime } from '/static/api.js';
 import { themeColors, useChart, num } from '/static/charts.js';
+import { initial, writeRoute } from '/static/route.js';
+import { onThemeChange } from '/static/theme.js';
 
 export const LAYERS = {
   source: { title: 'Источник', color: '#1f6feb' },
@@ -78,13 +80,22 @@ export const LineageTab = {
   setup() {
     const data = ref(null);
     const error = ref('');
-    const selected = ref('');
+    const selected = ref(initial('lineage', 'node', null, ''));
     const chartEl = ref(null);
+    const scrollEl = ref(null);
     const draw = useChart(chartEl);
     const COL_W = 190;
     const ROW_H = 46;
 
-    const graph = computed(() => data.value ? layout(data.value.nodes, data.value.edges) : null);
+    const full = computed(() => data.value ? layout(data.value.nodes, data.value.edges) : null);
+    // Для выбранного узла рисуется только его цепочка: на общей схеме она терялась среди сотни узлов
+    const view = computed(() => {
+      const rel = related.value;
+      if (!rel) return data.value;
+      return { nodes: data.value.nodes.filter(n => rel.has(n.code)),
+               edges: data.value.edges.filter(e => rel.has(e.from_code) && rel.has(e.to_code)) };
+    });
+    const graph = computed(() => !view.value ? null : related.value ? layout(view.value.nodes, view.value.edges) : full.value);
     const byCode = computed(() => Object.fromEntries((data.value?.nodes || []).map(n => [n.code, n])));
     const targets = computed(() => (data.value?.nodes || []).filter(n => n.layer === 'indicator' || n.layer === 'dashboard')
       .sort((a, b) => (a.layer === 'dashboard') - (b.layer === 'dashboard') || a.name.localeCompare(b.name, 'ru')));
@@ -93,11 +104,11 @@ export const LineageTab = {
 
     // Для показателя и дашборда – цепочка до источников, для остальных – в обе стороны
     const related = computed(() => {
-      if (!selected.value || !graph.value) return null;
       const node = byCode.value[selected.value];
-      const up = closure(selected.value, graph.value.parents);
+      if (!node || !full.value) return null;
+      const up = closure(selected.value, full.value.parents);
       if (node.layer === 'indicator' || node.layer === 'dashboard') return up;
-      return new Set([...up, ...closure(selected.value, graph.value.children)]);
+      return new Set([...up, ...closure(selected.value, full.value.children)]);
     });
     const chain = computed(() => {
       if (!related.value) return [];
@@ -112,8 +123,7 @@ export const LineageTab = {
       const g = graph.value;
       if (!g) return;
       const c = themeColors();
-      const rel = related.value;
-      const fade = (on) => (rel && !on ? 0.18 : 1);
+      const chosen = Boolean(related.value);
       draw({
         animation: false,
         tooltip: { confine: true, formatter: (p) => p.dataType === 'edge'
@@ -122,21 +132,16 @@ export const LineageTab = {
         series: [{
           type: 'graph', layout: 'none', roam: false, left: COL_W / 2, right: COL_W / 2, top: ROW_H / 2, bottom: ROW_H / 2,
           edgeSymbol: ['none', 'arrow'], edgeSymbolSize: 6,
-          data: data.value.nodes.map(n => {
-            const on = !rel || rel.has(n.code);
-            return {
-              id: n.code, name: n.code, fullName: n.name, layer: n.layer, description: n.description,
-              x: g.coords[n.code].x * COL_W, y: g.coords[n.code].y * ROW_H,
-              symbol: 'roundRect', symbolSize: [COL_W - 26, 30],
-              itemStyle: { color: LAYERS[n.layer].color, opacity: fade(on), borderColor: n.code === selected.value ? c.text : 'transparent', borderWidth: 2 },
-              label: { show: true, formatter: n.name, color: '#fff', fontSize: 11, width: COL_W - 36, overflow: 'truncate', opacity: fade(on) },
-            };
-          }),
-          links: data.value.edges.map(e => {
-            const on = !rel || (rel.has(e.from_code) && rel.has(e.to_code));
-            return { source: e.from_code, target: e.to_code, transformation: e.transformation,
-              lineStyle: { color: on && rel ? c.text : c.muted, opacity: rel ? (on ? 0.8 : 0.08) : 0.45, width: on && rel ? 1.6 : 1, curveness: 0.12 } };
-          }),
+          data: view.value.nodes.map(n => ({
+            id: n.code, name: n.code, fullName: n.name, layer: n.layer, description: n.description,
+            x: g.coords[n.code].x * COL_W, y: g.coords[n.code].y * ROW_H,
+            symbol: 'roundRect', symbolSize: [COL_W - 22, 36],
+            itemStyle: { color: LAYERS[n.layer].color, borderColor: n.code === selected.value ? c.text : 'transparent', borderWidth: 2 },
+            label: { show: true, formatter: n.name, color: '#fff', fontSize: 11, lineHeight: 13, width: COL_W - 32, height: 26, overflow: 'break', lineOverflow: 'truncate' },
+          })),
+          links: view.value.edges.map(e => ({
+            source: e.from_code, target: e.to_code, transformation: e.transformation,
+            lineStyle: { color: chosen ? c.text : c.muted, opacity: chosen ? 0.6 : 0.45, width: chosen ? 1.4 : 1, curveness: 0.12 } })),
           emphasis: { disabled: true },
         }],
       }, { click: (p) => { if (p.dataType === 'node') selected.value = p.data.id === selected.value ? '' : p.data.id; } });
@@ -145,13 +150,20 @@ export const LineageTab = {
     async function load() {
       try {
         data.value = await api('GET', '/api/dashboards/lineage');
-        await nextTick();
-        render();
+        await show();
       } catch (e) { error.value = e.message; }
     }
-    watch(selected, async () => { await nextTick(); render(); });
+    async function show() {
+      await nextTick();
+      render();
+      // Источники стоят посередине первого столбца, общая схема открывается на них, а не на пустом углу
+      const box = scrollEl.value;
+      if (box) { box.scrollTop = (box.scrollHeight - box.clientHeight) / 2; box.scrollLeft = 0; }
+    }
+    watch(selected, () => { writeRoute('lineage', { node: selected.value }); show(); });
     onMounted(load);
-    return { data, error, selected, chartEl, size, targets, byCode, chain, incoming, outgoing, LAYERS, STATUS, num, formatDateTime };
+    onThemeChange(render);
+    return { data, error, selected, chartEl, scrollEl, size, targets, byCode, chain, incoming, outgoing, LAYERS, STATUS, num, formatDateTime };
   },
   template: `
     <section>
@@ -166,8 +178,8 @@ export const LineageTab = {
           <div class="legend"><span v-for="(l, k) in LAYERS" :key="k"><i :style="{ background: l.color }"></i>{{ l.title }}</span></div>
         </div>
         <div class="card lineage-card">
-          <div class="lineage-scroll"><div ref="chartEl" :style="{ width: size.width + 'px', height: size.height + 'px' }"></div></div>
-          <p class="hint">Щелчок по узлу выделяет цепочку.</p>
+          <div class="lineage-scroll" ref="scrollEl"><div ref="chartEl" :style="{ width: size.width + 'px', height: size.height + 'px' }"></div></div>
+          <p class="hint">Щелчок по узлу оставляет на схеме его цепочку от источников.<template v-if="selected"> <a href="#" @click.prevent="selected = ''">Показать всю схему</a></template></p>
         </div>
         <div v-if="selected && byCode[selected]" class="dash-grid">
           <div class="card">

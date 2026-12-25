@@ -1,4 +1,7 @@
 """Конвейер без БД и сети."""
+import importlib.util
+import json
+import os
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -86,6 +89,25 @@ def test_parse_cron(expression, ok):
             parse_cron(expression)
 
 
+@pytest.mark.parametrize("field, days", [("1-5", "пн вт ср чт пт"), ("0", "вс"), ("7", "вс"), ("1", "пн"), ("6", "сб"),
+                                         ("1,3,5", "пн ср пт"), ("5-7", "пт сб вс"), ("mon-fri", "пн вт ср чт пт")])
+def test_cron_weekdays_start_with_sunday(field, days):
+    """APScheduler нумерует дни с понедельника, и «по будням» срабатывало со вторника по субботу."""
+    from datetime import datetime, timedelta
+
+    trigger = parse_cron(f"0 5 * * {field}")
+    monday = datetime(2026, 12, 21, tzinfo=trigger.timezone)
+    fired = [("пн", "вт", "ср", "чт", "пт", "сб", "вс")[d] for d in range(7)
+             if (trigger.get_next_fire_time(None, monday + timedelta(days=d)) - monday).days == d]
+    assert " ".join(fired) == days
+
+
+@pytest.mark.parametrize("field", ["8", "5-1", "1-9", "1-5/0"])
+def test_cron_wrong_weekday(field):
+    with pytest.raises(ValueError):
+        parse_cron(f"0 5 * * {field}")
+
+
 def test_missed_run():
     from datetime import datetime, timedelta, timezone
 
@@ -117,6 +139,10 @@ def test_new_collector_files(tmp_path):
     os.utime(imported, (since.timestamp() + 3600,) * 2)
     found = new_collector_files(tmp_path, {"c_full.jsonl.gz"}, since)
     assert [p.name for p in found] == ["b_incremental.jsonl.gz"]
+    # Части незаконченного сбора сборщик ещё соберёт в один файл и удалит
+    pending = tmp_path / "pending" / "full"
+    pending.mkdir(parents=True)
+    (pending / "w_20260918T000000000000_20260918T120000000000_5_20260918T130000000000.jsonl.gz").write_bytes(b"x")
     # импорта ещё не было, недописанный .part не учитывается
     assert [p.name for p in new_collector_files(tmp_path, set(), None)] == ["a_incremental.jsonl.gz", "b_incremental.jsonl.gz",
                                                                              "c_full.jsonl.gz"]
@@ -157,28 +183,66 @@ def test_marker_review_masks_contacts():
     assert "[телефон]" in masked and "[e-mail]" in masked and "911" not in masked and "example.com" not in masked
 
 
-def test_collector_retries(monkeypatch, tmp_path):
-    """Сбор при недоступности портала повторяется, окно отладки нет."""
-    import importlib.util
+@pytest.mark.skipif(os.name != "nt", reason="занятый байт нельзя прочитать только в Windows")
+def test_dashboard_sees_running_collection(tmp_path):
+    from datetime import datetime, timedelta, timezone
 
-    spec = importlib.util.spec_from_file_location("collector", Path(__file__).resolve().parents[1] / "tools" / "trudvsem_collector" / "collector.py")
-    collector = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(collector)
-    monkeypatch.setattr(collector, "BASE_DIR", tmp_path)
-    (tmp_path / "state.json").write_text('{"last_full": "2099-01-01T00:00:00+00:00"}', encoding="utf-8")
-    calls, pauses = [], []
-    monkeypatch.setattr(collector.time, "sleep", lambda sec: pauses.append(sec))
+    from dpo_monitor.etl.scheduler import collector_running
 
-    def fake_run(mode, date_from, date_to, attempt=1):
-        calls.append(attempt)
-        return 0 if attempt == 3 else 1
+    spec = importlib.util.spec_from_file_location("collector_tool", Path(__file__).resolve().parents[1] / "tools/trudvsem_collector/collector.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    now = datetime.now(timezone.utc)
+    assert collector_running(tmp_path, now) is None  # сборщик ещё не запускался
+    lock = tool.Lock(tmp_path / "collector.lock")
+    assert lock.acquire()
+    try:
+        assert collector_running(tmp_path, now) is None  # state.json ещё нет
+        content = {"running": {"started_at": tool.fmt(now - timedelta(minutes=5)), "mode": "full"}}
+        (tmp_path / "state.json").write_text(json.dumps(content), encoding="utf-8")
+        parts = tmp_path / "pending" / "full"
+        parts.mkdir(parents=True)
+        for hours, records in ((3, 40), (2, 2)):
+            start = now - timedelta(hours=hours)
+            (parts / tool.window_name(start, start + timedelta(hours=1), records, now)).write_bytes(b"")
+        seen = collector_running(tmp_path, now)
+        assert (seen["mode"], seen["status"], seen["records"], seen["windows"]) == ("full", "running", 42, 2)
+        assert 299 <= seen["duration_sec"] <= 301
+    finally:
+        lock.release()
+    assert collector_running(tmp_path, now) is None  # запись осталась, но сборщик уже не работает
 
-    monkeypatch.setattr(collector, "run", fake_run)
-    monkeypatch.setattr(sys, "argv", ["collector.py"])
-    assert collector.main() == 0 and calls == [1, 2, 3] and pauses == [1800, 1800]
-    calls.clear()
-    monkeypatch.setattr(sys, "argv", ["collector.py", "--from", "2026-09-01T00:00:00", "--to", "2026-09-01T01:00:00"])
-    assert collector.main() == 1 and calls == [1]
+
+def test_collector_notice():
+    from datetime import datetime, timezone
+
+    from dpo_monitor.etl.scheduler import collector_notice
+    now = datetime(2026, 12, 25, 12, tzinfo=timezone.utc)
+
+    def run(day, mode, status, **extra):
+        return {"started_at": f"2026-12-{day:02d}T12:00:00Z", "finished_at": f"2026-12-{day:02d}T14:00:00Z", "mode": mode,
+                "status": status, **extra}
+
+    assert collector_notice([], now) is None
+    assert collector_notice([run(24, "incremental", "success"), run(24, "full", "paused")], now) is None
+    failed = collector_notice([run(24, "incremental", "success"), run(25, "incremental", "failed", error="timed out")], now)
+    assert failed["level"] == "warning" and "timed out" in failed["text"]
+    # Полный срез срывался пять дней, изменения не собирались
+    silent = collector_notice([run(19, "incremental", "success")] + [run(d, "full", "failed", error="x") for d in range(20, 25)], now)
+    assert silent["level"] == "error" and "с 19.12.2026 17:00 МСК" in silent["text"]
+    assert collector_notice([run(24, "full", "failed", error="x")], now)["text"].startswith("Новые вакансии не собирались ни разу")
+
+
+def test_schedule_uses_system_clock(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from dpo_monitor.etl import scheduler
+    # База поясов считает Астану и Бишкек UTC+5, Windows – UTC+6. Запуск в 16:30 приходился на 17:30
+    monkeypatch.setattr(scheduler, "get_localzone", lambda: timezone(timedelta(hours=-11)))
+    here = datetime.now().astimezone().utcoffset()
+    assert datetime.now(scheduler.system_timezone()).utcoffset() == here
+    due = parse_cron("30 16 * * *").get_next_fire_time(None, datetime.now(timezone.utc))
+    assert (due.astimezone().hour, due.astimezone().minute) == (16, 30)
 
 
 @pytest.mark.parametrize("params, ok", [

@@ -7,8 +7,9 @@ import os
 import shutil
 import threading
 import time
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-
+from statistics import median
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -19,6 +20,7 @@ from dpo_monitor.api.deps import CurrentUser, require_role
 from dpo_monitor.api.etl import run_title
 from dpo_monitor.db.pool import connection
 from dpo_monitor.etl import service
+from dpo_monitor.etl.vacancy_rules import RULES_QUALITY, RULES_VERSION
 from dpo_monitor.etl.runner import INTERRUPTED
 from dpo_monitor.settings import get_settings
 
@@ -163,6 +165,92 @@ def region_map(section: int | None = Query(None, ge=2, le=22), user: CurrentUser
     return {"ready": True, "state": state, "sections": sections, "section": section, "adjusted": adjusted, "regions": regions}
 
 
+COMPARE_MAX = 4          # больше четырёх линий на графике не различить
+COMPARE_MIN_DPO = 30     # ДПО-вакансий за период, с которых доли субъекта входят в типичные
+
+
+def _typical(values) -> float | None:
+    """Медиана известных значений: показатель типичного субъекта."""
+    known = [v for v in values if v is not None]
+    return median(known) if known else None
+
+
+@router.get("/compare")
+def compare(codes: list[str] = Query(default=[], max_length=COMPARE_MAX), section: int | None = Query(None, ge=2, le=22),
+            weeks: int = Query(26, ge=8, le=52), days: int = Query(90, ge=28, le=365),
+            user: CurrentUser = Depends(analyst)) -> dict:
+    """Субъекты рядом друг с другом и с типичным субъектом. Без codes – три субъекта с наибольшим спросом."""
+    with connection(user.role) as conn:
+        state = conn.execute("select * from mart.data_status").fetchone()
+        if not state or state["vacancies_last_complete_day"] is None:
+            return {"ready": False, "state": state}
+        last = state["vacancies_last_complete_day"]
+        sections, section, adjusted = _coverage_sections(conn, section)
+        regions, _ = _rating(conn, last, section)
+        by_code = {r["code"]: r for r in regions}
+        chosen = list(dict.fromkeys(c for c in codes if c in by_code))
+        if not chosen:
+            chosen = [r["code"] for r in sorted(regions, key=lambda r: -r["dpo_28d"])[:3]]
+        ranks = {r["territory_code"]: r for r in conn.execute(
+            """select territory_code, rank_in_section as adj_rank, regions_in_section as adj_regions
+                 from mart.training_coverage_adj where okved_row_no = %s""", (section,)).fetchall()}
+        labour = {r["territory_code"]: r for r in conn.execute(
+            """select territory_code, period, value::float8 as value from mart.labour_monthly
+                where indicator_code = 'unemployment_rate_3m' and kind = 'region'
+                  and period = (select max(period) from mart.labour_monthly
+                                 where indicator_code = 'unemployment_rate_3m' and kind = 'region')""").fetchall()}
+        first_week, first_day = last - timedelta(days=7 * weeks - 1), last - timedelta(days=days - 1)
+        weekly = conn.execute(
+            """select territory_code, (day - %s::date) / 7 as week, sum(new_vacancies)::int as vacancies,
+                      sum(new_dpo_vacancies)::int as dpo
+                 from mart.vacancy_daily where day between %s and %s group by 1, 2""", (first_week, first_week, last)).fetchall()
+        demand = conn.execute(
+            """select territory_code, requirement, sum(vacancies)::int as vacancies from mart.demand_requirements
+                where feature = 'dpo' and day between %s and %s group by 1, 2""", (first_day, last)).fetchall()
+        totals = {r["territory_code"]: r["dpo"] for r in conn.execute(
+            """select territory_code, sum(new_dpo_vacancies)::int as dpo from mart.vacancy_daily
+                where day between %s and %s group by 1""", (first_day, last)).fetchall()}
+        requirements = conn.execute(
+            "select code, name from mart.dim_requirement where feature = 'dpo' order by sort_order").fetchall()
+        professions = conn.execute(
+            """select territory_code, profession, vacancies from (
+                      select territory_code, profession, sum(vacancies)::int as vacancies,
+                             row_number() over (partition by territory_code order by sum(vacancies) desc, profession) as n
+                        from mart.demand_professions
+                       where feature = 'dpo' and territory_code = any(%s) and day between %s and %s group by 1, 2) x
+                where n <= 5 order by territory_code, n""", (chosen, first_day, last)).fetchall()
+
+    shares: dict = defaultdict(dict)       # субъект → неделя → доля ДПО
+    for r in weekly:
+        if r["vacancies"]:
+            shares[r["territory_code"]][r["week"]] = r["dpo"] / r["vacancies"]
+    structure: dict = defaultdict(dict)    # субъект → вид требования → доля среди ДПО-вакансий
+    for r in demand:
+        if totals.get(r["territory_code"]):
+            structure[r["territory_code"]][r["requirement"]] = r["vacancies"] / totals[r["territory_code"]]
+    enough = [code for code in by_code if (totals.get(code) or 0) >= COMPARE_MIN_DPO]
+
+    def unemployment(code: str) -> float | None:
+        return labour[code]["value"] if code in labour else None
+
+    items = [{**by_code[code], **ranks.get(code, {}), "unemployment": unemployment(code), "dpo_period": totals.get(code) or 0,
+              "weekly": [shares[code].get(w) for w in range(weeks)],
+              "requirements": {r["code"]: structure[code].get(r["code"], 0.0) for r in requirements} if totals.get(code) else None,
+              "professions": [{"profession": p["profession"], "vacancies": p["vacancies"], "share": p["vacancies"] / totals[code]}
+                              for p in professions if p["territory_code"] == code]} for code in chosen]
+    active = [r for r in regions if r["vacancies_28d"]]  # без территорий, где вакансий не публиковали
+    typical = {"dpo_28d": _typical(r["dpo_28d"] for r in active), "vacancies_28d": _typical(r["vacancies_28d"] for r in active),
+               "dpo_share": _typical(r["dpo_share"] for r in active), "trained_total": _typical(r["trained_total"] for r in active),
+               "unemployment": _typical(unemployment(code) for code in by_code),
+               "weekly": [_typical(shares[code].get(w) for code in by_code) for w in range(weeks)],
+               "requirements": {r["code"]: _typical(structure[code].get(r["code"], 0.0) for code in enough) for r in requirements}}
+    return {"ready": True, "state": state, "sections": sections, "section": section, "adjusted": adjusted,
+            "territories": [{"code": r["code"], "name": r["name"]} for r in regions], "codes": chosen, "items": items,
+            "typical": typical, "requirements": requirements, "days": days,
+            "weeks": [first_week + timedelta(days=7 * w) for w in range(weeks)],
+            "labour_period": next(iter(labour.values()))["period"] if labour else None}
+
+
 @router.get("/subject")
 def subject(territory: str = "RU", weeks: int = Query(26, ge=8, le=104), section: int | None = Query(None, ge=2, le=22),
             breakdown_days: int = Query(90, ge=7, le=365), user: CurrentUser = Depends(analyst)) -> dict:
@@ -278,7 +366,7 @@ def subject(territory: str = "RU", weeks: int = Query(26, ge=8, le=104), section
         anomaly_rows = conn.execute(
             """select day, actual::float8 as actual, yhat::float8 as yhat, yhat_lower::float8 as yhat_lower,
                       yhat_upper::float8 as yhat_upper, deviation::float8 as deviation, direction
-                 from mart.demand_anomalies where territory_code = %s and day >= %s order by day desc""",
+                 from mart.demand_anomalies where territory_code = %s and day >= %s and is_workday order by day desc""",
             (territory, last - timedelta(days=27))).fetchall()
         refreshed = conn.execute("select max(finished_at) as t from meta.mart_refreshes").fetchone()["t"]
 
@@ -303,6 +391,7 @@ def subject(territory: str = "RU", weeks: int = Query(26, ge=8, le=104), section
                  "items": [r for r in anomaly_rows if r["direction"]],
                  "last_day": anomaly_rows[0]["day"] if anomaly_rows else None}
     return {"ready": True, "territories": territories, "territory": current, "state": state, "refreshed_at": refreshed,
+            "lag_days": (_msk_today() - last).days, "rules_quality": RULES_QUALITY if RULES_QUALITY["version"] == RULES_VERSION else None,
             "kpi": kpi, "weekly": weekly, "forecast": forecast, "alignment": alignment, "index": index,
             "coverage": coverage, "adjusted": adjusted, "sections": sections, "section": section, "breakdown": breakdown,
             "regions": regions, "districts": districts, "premium": premium, "anomalies": anomalies,
@@ -439,8 +528,7 @@ def ops(days: int = Query(30, ge=7, le=180), user: CurrentUser = Depends(enginee
         s["failure"] = failure
         if failure:
             # Сбой, который система устранит сама, – замечание, остальные требуют вмешательства инженера
-            level = "warning" if failure["retry_mode"] == "retry" else "error"
-            alerts.append({"level": level, "area": s["name"], "text": failure["message"],
+            alerts.append({"level": failure["level"], "area": s["name"], "text": failure["message"],
                            "upload": {"year": failure["upload_year"], "run_id": failure["run_id"]}
                            if failure.get("upload_year") else None})
         elif s["failed_24h"]:
@@ -473,13 +561,8 @@ def ops(days: int = Query(30, ge=7, le=180), user: CurrentUser = Depends(enginee
         collector = service.scheduler.collector_status() if service.scheduler else None
     except Exception:  # noqa: BLE001
         collector = None
-    if collector and collector["last"] and collector["last"].get("status") == "failed":
-        last = collector["last"]
-        when = datetime.fromisoformat(last["started_at"].replace("Z", "+00:00")) + timedelta(hours=3)
-        attempt = f", попытка {last['attempt']}" if last.get("attempt") else ""
-        alerts.append({"level": "warning", "area": "Сборщик вакансий",
-                       "text": f"Сбор {when:%d.%m.%Y %H:%M} МСК{attempt} завершился ошибкой ({last.get('error')}). "
-                               "Данные не теряются, следующий успешный сбор возьмёт пропущенное окно"})
+    if collector and collector["notice"]:
+        alerts.append({**collector["notice"], "area": "Сборщик вакансий"})
     # Прерванный закрытием программы расчёт не считается ошибкой
     if last_forecast and last_forecast["status"] == "failed" and last_forecast["message"] != INTERRUPTED:
         alerts.append({"level": "error", "area": "Прогноз",

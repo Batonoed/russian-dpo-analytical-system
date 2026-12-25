@@ -21,7 +21,7 @@ from dpo_monitor.etl.runner import RunAlreadyActive
 from dpo_monitor.etl.form1pk import parse_workbook
 from dpo_monitor.etl.http import SIGNATURES
 from dpo_monitor.etl.sources.minobr_1pk import MIN_YEAR, UPLOAD_DIR, Minobr1PkSource, expected_types, workbook_files
-from dpo_monitor.etl.scheduler import parse_cron
+from dpo_monitor.etl.scheduler import COLLECTOR_SOURCE, parse_cron
 
 def run_title(r: str = "r", s: str = "s") -> str:
     """Название запуска для журналов. У сводов 1-ПК в скобках год, чтобы инженер видел, какой свод загружается."""
@@ -89,6 +89,8 @@ def list_sources(user: CurrentUser = Depends(engineer)) -> list[dict]:
         row["notes"] = getattr(service.runner.sources.get(row["code"]), "notes", "") if row["implemented"] else ""
         row["next_run_at"] = service.scheduler.next_run(row["code"]) if service.scheduler else None
         row["auto_check"] = service.scheduler.auto_check(row["code"]) if service.scheduler else None
+        directory = service.scheduler.collector_directory() if service.scheduler and row["code"] == COLLECTOR_SOURCE else None
+        row["collector_directory"] = str(directory) if directory else None
     return rows
 
 
@@ -156,6 +158,8 @@ def pk_years(user: CurrentUser = Depends(engineer)) -> dict:
     if last and kind_of(last) == "blocked":
         years = last["params"].get("years") if isinstance(last["params"].get("years"), list) else None
         blocked = {"run_id": last["id"], "year": last["params"].get("failed_year") or (years[0] if years else None)}
+        if blocked["year"] in {r["year"] for r in loaded}:
+            blocked = None
     return {"loaded": loaded, "min_year": MIN_YEAR, "max_year": date.today().year,
             "site_years": site_years, "site_checked_at": site["logged_at"] if site else None, "blocked": blocked}
 

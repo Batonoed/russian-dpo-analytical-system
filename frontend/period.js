@@ -1,5 +1,5 @@
 // Выбор периода по календарю. Даты – строки ГГГГ-ММ-ДД, пустые значения означают весь период данных.
-import { ref, computed, watch, onMounted, onUnmounted } from '/static/vendor/vue.esm-browser.prod.js';
+import { ref, computed, onMounted, onUnmounted } from '/static/vendor/vue.esm-browser.prod.js';
 import { formatDate } from '/static/charts.js';
 
 const DAY = 86400000;

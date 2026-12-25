@@ -116,7 +116,7 @@ check("контакты не попали в данные", "Иванова" not
 
 r2 = run(eng, {"import_dir": str(fixture)})
 check("повторный импорт: файлы пропущены", r2["status"] == "success" and r2["records_received"] == 0
-      and sum("уже импортирован" in l["message"] for l in r2["log"]) == 3)
+      and any("Новых файлов 0, импортировано раньше 3" in l["message"] for l in r2["log"]))
 
 r3 = run(eng, {"reclassify": True})
 check("пересчёт признаков по запросу", r3["status"] == "success" and r3["records_received"] == 0
@@ -149,6 +149,9 @@ check("имя таблицы с внедрением SQL отклонено", en
 check("неизвестный столбец фильтра отклонён",
       eng.get("/api/data/tables/core.vacancies", params={"filter_column": "x;--", "filter_value": "1"}).status_code == 422)
 sorted_rows = eng.get("/api/data/tables/core.key_rate", params={"order_by": "rate_date", "desc": "true", "limit": 1}).json()["rows"]
+part = eng.get("/api/data/tables/core.territories", params={"filter_column": "name", "filter_value": "МОСК"}).json()["total_filtered"]
+whole = eng.get("/api/data/tables/core.territories", params={"filter_column": "name", "filter_value": "Москва", "filter_exact": True}).json()
+check("отбор без учёта регистра кириллицы и по полному совпадению", part >= 2 and whole["total_filtered"] == 1, f"{part}, {whole['total_filtered']}")
 check("сортировка", sorted_rows and sorted_rows[0]["rate_date"] >= "2026-09-01", str(sorted_rows))
 csv = eng.get("/api/data/tables/core.key_rate/export", params={"fmt": "csv"})
 check("выгрузка CSV", csv.status_code == 200 and csv.text.lstrip("﻿").startswith("rate_date;rate") and csv.text.count("\n") > 3000)
@@ -156,7 +159,7 @@ xlsx = eng.get("/api/data/tables/core.territories/export", params={"fmt": "xlsx"
 check("выгрузка XLSX", xlsx.status_code == 200 and xlsx.content[:2] == b"PK" and "spreadsheet" in xlsx.headers["content-type"])
 filtered = eng.get("/api/data/tables/core.territories/export", params={"fmt": "csv", "filter_column": "parent_code", "filter_value": "FD-URAL"})
 check("выгрузка с фильтром", filtered.text.count("\n") == 7, filtered.text[:300])
-audit = admin.get("/api/admin/audit").json()
+audit = admin.get("/api/admin/audit").json()["rows"]
 check("выгрузки попадают в аудит", sum(a["action"] == "data.exported" for a in audit) >= 3)
 
 print(f"\nИтого: {sum(results)}/{len(results)}")

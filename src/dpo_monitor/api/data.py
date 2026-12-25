@@ -16,6 +16,7 @@ from starlette.background import BackgroundTask
 from dpo_monitor.api.deps import CurrentUser, audit, require_role
 from dpo_monitor.db.pool import connection
 from dpo_monitor.safe_export import SafeCsvWriter, xlsx_cell
+from dpo_monitor.text import fold_case
 
 router = APIRouter(prefix="/api/data", tags=["data"])
 data_roles = require_role("engineer", "analyst")
@@ -61,14 +62,16 @@ def _split(full_name: str) -> tuple[str, str]:
 
 
 def _query(schema: str, table: str, columns: list[dict], filter_column: str | None, filter_value: str | None,
-           order_by: str | None, descending: bool) -> tuple[sql.Composed, list]:
+           order_by: str | None, descending: bool, exact: bool = False) -> tuple[sql.Composed, list]:
+    """Запрос строк таблицы. Отбор ищет часть текста без учёта регистра, exact – совпадение целиком (коды)."""
     names = [c["name"] for c in columns]
     where, args = sql.SQL(""), []
     if filter_column and filter_value:
         if filter_column not in names:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Неизвестный столбец фильтра")
-        where = sql.SQL(" where {}::text ilike %s").format(sql.Identifier(filter_column))
-        args.append(f"%{filter_value}%")
+        condition = " where {}::text = %s" if exact else " where position(%s in mart.fold_case({}::text)) > 0"
+        where = sql.SQL(condition).format(sql.Identifier(filter_column))
+        args.append(filter_value if exact else fold_case(filter_value))
     order = sql.SQL("")
     if order_by:
         if order_by not in names:
@@ -90,12 +93,12 @@ def list_tables(user: CurrentUser = Depends(data_roles)) -> list[dict]:
 
 @router.get("/tables/{full_name}")
 def table_rows(full_name: str, limit: int = Query(100, ge=1, le=1000), offset: int = Query(0, ge=0),
-               filter_column: str | None = None, filter_value: str | None = None,
+               filter_column: str | None = None, filter_value: str | None = None, filter_exact: bool = False,
                order_by: str | None = None, desc: bool = False, user: CurrentUser = Depends(data_roles)) -> dict:
     schema, table = _split(full_name)
     with connection(user.role) as conn:
         columns = [c for c in _columns(conn, schema, table) if (schema, table, c["name"]) not in HIDDEN_COLUMNS]
-        query, args = _query(schema, table, columns, filter_column, filter_value, order_by, desc)
+        query, args = _query(schema, table, columns, filter_column, filter_value, order_by, desc, filter_exact)
         rows = conn.execute(sql.SQL("{} limit %s offset %s").format(query), (*args, limit + 1, offset)).fetchall()
         total = None
         if filter_value:
@@ -114,14 +117,25 @@ def _cell(value):
 
 @router.get("/tables/{full_name}/export")
 def export_table(full_name: str, request: Request, fmt: str = Query("csv", pattern="^(csv|xlsx)$"),
-                 filter_column: str | None = None, filter_value: str | None = None,
-                 order_by: str | None = None, desc: bool = False, user: CurrentUser = Depends(data_roles)):
+                 filter_column: str | None = None, filter_value: str | None = None, filter_exact: bool = False,
+                 order_by: str | None = None, desc: bool = False, check: bool = False,
+                 user: CurrentUser = Depends(data_roles)):
+    """Выгрузка таблицы с тем же отбором. check – только проверка, что таблица помещается на лист Excel."""
     schema, table = _split(full_name)
     stamp = datetime.now().strftime("%Y%m%d_%H%M")
     filename = f"{schema}.{table}_{stamp}.{fmt}"
     with connection(user.role) as conn:
         columns = _columns(conn, schema, table)
-        query, args = _query(schema, table, columns, filter_column, filter_value, order_by, desc)
+        query, args = _query(schema, table, columns, filter_column, filter_value, order_by, desc, filter_exact)
+        if fmt == "xlsx":
+            rows = conn.execute(sql.SQL("select count(*) as n from (select 1 from ({}) q limit %s) x").format(query),
+                                (*args, XLSX_MAX_ROWS + 1)).fetchone()["n"]
+            if rows > XLSX_MAX_ROWS:
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                    "В таблице больше миллиона строк, на лист Excel они не помещаются. "
+                                    "Задайте отбор или скачайте CSV")
+        if check:
+            return {"ok": True}
         audit(conn, request, user, "data.exported", "table", f"{schema}.{table}",
               {"format": fmt, "filter": {filter_column: filter_value} if filter_value else None})
     names = [c["name"] for c in columns]
@@ -151,13 +165,10 @@ def export_table(full_name: str, request: Request, fmt: str = Query("csv", patte
     workbook = openpyxl.Workbook(write_only=True)
     sheet = workbook.create_sheet(table[:31])
     sheet.append(names)
-    written = 0
     with connection(user.role) as conn, conn.cursor(name="export") as cursor:
         cursor.itersize = 5000
         cursor.execute(query, args)
         for row in cursor:
-            if written >= XLSX_MAX_ROWS:
-                break
             values = []
             for n in names:
                 value = row[n] if isinstance(row[n], datetime) else _cell(row[n])
@@ -166,7 +177,6 @@ def export_table(full_name: str, request: Request, fmt: str = Query("csv", patte
                     value = value.astimezone().replace(tzinfo=None)
                 values.append(xlsx_cell(sheet, value))
             sheet.append(values)
-            written += 1
     tmp = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
     tmp.close()
     workbook.save(tmp.name)

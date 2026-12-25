@@ -81,7 +81,8 @@ check("узлы-источники соответствуют загрузчик
       str({nodes[c]["object_ref"] for c in by_layer("source")} ^ source_codes))
 check("для витрин — число строк и время пересчёта", all(nodes[c]["updated_at"] for c in by_layer("mart") if not c.startswith("mart.forecast_"))
       and nodes["mart.vacancy_daily"]["rows"] is not None)
-check("четыре дашборда в реестре", set(by_layer("dashboard")) == {"dash.subject", "dash.forecast", "dash.ops", "dash.pk"})
+check("все дашборды в реестре", set(by_layer("dashboard")) == {"dash.subject", "dash.compare", "dash.forecast", "dash.ops", "dash.pk", "dash.guest"},
+      str(by_layer("dashboard")))
 
 check("неизвестная территория → 404", ana.get("/api/dashboards/subject", params={"territory": "XX"}).status_code == 404)
 check("проверка параметра периода", ana.get("/api/dashboards/subject", params={"weeks": 3}).status_code == 422)
@@ -109,6 +110,18 @@ if ru["ready"]:
     check("каждая вакансия учтена хотя бы по одному требованию", req["dpo"] >= b["totals"]["dpo"] and req["training"] >= b["totals"]["training"],
           f"{req} против {b['totals']}")
     check("окно разбивки — 28 дней до последнего полного дня", b["to"] == last and b["days"] == 28)
+    # Сравнение субъектов: те же числа, что в рейтинге дашборда
+    codes = [r["code"] for r in sorted(ru["regions"], key=lambda r: -r["dpo_28d"])[:4]]
+    cmp4 = ana.get("/api/dashboards/compare", params={"codes": codes}).json()
+    check("сравнение: порядок и числа как в рейтинге", cmp4["codes"] == codes and all(
+        i["dpo_28d"] == next(r["dpo_28d"] for r in ru["regions"] if r["code"] == i["code"]) for i in cmp4["items"]), str(cmp4["codes"]))
+    check("сравнение: недели и доли заполнены", len(cmp4["weeks"]) == len(cmp4["typical"]["weekly"]) == len(cmp4["items"][0]["weekly"]) == 26
+          and all(0 <= v <= 1 for i in cmp4["items"] for v in i["weekly"] if v is not None))
+    check("сравнение: повтор и неизвестный код отброшены", ana.get("/api/dashboards/compare",
+          params={"codes": [codes[0], codes[0], "XX"]}).json()["codes"] == codes[:1])
+    check("сравнение: без выбора три субъекта, больше четырёх нельзя", len(ana.get("/api/dashboards/compare").json()["codes"]) == 3
+          and ana.get("/api/dashboards/compare", params={"codes": codes + ["01"]}).status_code == 422)
+    check("сравнение доступно только аналитику", eng.get("/api/dashboards/compare").status_code == 403)
     # Обеспеченность считается для субъектов и округов, для РФ нет
     check("проверка параметра раздела", ana.get("/api/dashboards/subject", params={"section": 1}).status_code == 422)
     check("для РФ обеспеченность не рассчитывается", ru["coverage"] == [])
@@ -175,6 +188,10 @@ check("сигналы об аномалиях сравнивают факт с �
 check("день вне интервала действительно вне интервала",
       all((a["direction"] == "above" and a["actual"] > a["yhat_upper"]) or (a["direction"] == "below" and a["actual"] < a["yhat_lower"])
           for a in anomalies["items"]), str(anomalies["items"][:2]))
+calendar = {r["day"][:10]: r["is_workday"] for r in eng.get("/api/data/tables/core.calendar_days", params={"limit": 1000}).json()["rows"]}
+check("в сигналах только рабочие дни", all(calendar.get(a["day"], True) for a in anomalies["items"]), str(anomalies["items"][:2]))
+marked = [r for r in ana.get("/api/data/tables/mart.demand_anomalies", params={"limit": 1000}).json()["rows"]]
+check("рабочие дни отмечены по календарю", all(calendar.get(r["day"][:10], r["is_workday"]) == r["is_workday"] for r in marked), str(marked[:1]))
 
 report = ana.get("/api/dashboards/report", params={"territory": "RU", "weeks": 12})
 check("отчёт по территории выгружается книгой Excel", report.status_code == 200

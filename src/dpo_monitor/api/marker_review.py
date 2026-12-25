@@ -131,6 +131,8 @@ def next_item(review_id: int, item_id: int | None = None, user: CurrentUser = De
 def set_label(review_id: int, item_id: int, body: Label, user: CurrentUser = Depends(methodist)) -> dict:
     """Сохраняет метку и возвращает решение словаря."""
     with connection("methodist") as conn:
+        if _review(conn, review_id)["status"] == "done":
+            raise HTTPException(status.HTTP_409_CONFLICT, "Раунд завершён, его метки не меняются. Начните новый раунд")
         row = conn.execute(
             """update meta.marker_review_items set label = %s, comment = %s, labelled_by = %s, labelled_at = now()
                 where id = %s and review_id = %s returning dpo_markers, training_markers""",

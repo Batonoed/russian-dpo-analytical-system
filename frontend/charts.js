@@ -1,25 +1,31 @@
 // Графики ECharts и форматирование чисел.
 import { onMounted, onUnmounted } from '/static/vendor/vue.esm-browser.prod.js';
+import { lang } from '/static/lang.js';
 
 // Цвета берутся у элемента, если у раздела своя тема
 export function themeColors(el = document.documentElement) {
   const css = getComputedStyle(el);
   const v = (name) => css.getPropertyValue(name).trim();
-  return { text: v('--text'), surface: v('--surface'), muted: v('--muted'), border: v('--border'), accent: v('--accent'), danger: v('--danger'), ok: v('--ok'), warn: v('--warn') || '#b7791f', second: v('--second') || '#9fb3c8' };
+  return { text: v('--text'), surface: v('--surface'), muted: v('--muted'), border: v('--border'), accent: v('--accent'), danger: v('--danger'), ok: v('--ok'), warn: v('--warn'), training: v('--training'), second: v('--second') || '#9fb3c8' };
 }
 
 // График создаётся при первой отрисовке и уничтожается вместе с компонентом
 export function useChart(elRef) {
   let chart = null;
   const onResize = () => chart && chart.resize();
+  // Размер меняется не только вместе с окном: карточка растягивается до соседней, схема – до числа узлов
+  const observer = new ResizeObserver(onResize);
   onMounted(() => window.addEventListener('resize', onResize));
-  onUnmounted(() => { window.removeEventListener('resize', onResize); chart && chart.dispose(); });
+  onUnmounted(() => { window.removeEventListener('resize', onResize); observer.disconnect(); chart && chart.dispose(); });
   const render = (option, events = {}) => {
-    if (!elRef.value || !window.echarts) return null;
+    const el = elRef.value;
+    if (!el || !window.echarts) return null;
+    if (chart && chart.getDom() !== el) { observer.disconnect(); chart.dispose(); chart = null; }
     if (!chart) {
-      chart = window.echarts.init(elRef.value);
+      chart = window.echarts.init(el);
+      observer.observe(el);
       for (const [name, handler] of Object.entries(events)) chart.on(name, handler);
-    }
+    } else if (chart.getWidth() !== el.clientWidth || chart.getHeight() !== el.clientHeight) chart.resize();
     chart.setOption(option, true);
     return chart;
   };
@@ -38,12 +44,26 @@ export function axisStyle(c) {
 export const num = (v, digits = 0) => (v === null || v === undefined || Number.isNaN(Number(v)))
   ? '–' : Number(v).toLocaleString('ru-RU', { maximumFractionDigits: digits, minimumFractionDigits: 0 });
 
-export const percent = (v, digits = 1) => (v === null || v === undefined) ? '–' : `${(Number(v) * 100).toFixed(digits).replace('.', ',')} %`;
+// Дробная часть отделяется запятой, в английском точкой
+export const decimal = (text) => (lang === 'en' ? text : text.replace('.', ','));
+
+export const percent = (v, digits = 1) => (v === null || v === undefined) ? '–' : `${decimal((Number(v) * 100).toFixed(digits))} %`;
+
+// Место по порядку: «14-е место из 85»
+export const place = (n, of) => (lang === 'en' ? `rank ${n}${of ? ` of ${of}` : ''}` : `${n}-е место${of ? ` из ${of}` : ''}`);
+
+// Слово при числе: 1 запуск, 2 запуска, 5 запусков
+export function word(n, one, few, many) {
+  if (lang === 'en') return Math.abs(n) === 1 ? one : many;
+  const a = Math.abs(n) % 100; const b = a % 10;
+  return a > 10 && a < 20 ? many : b === 1 ? one : b > 1 && b < 5 ? few : many;
+}
+export const plural = (n, one, few, many) => `${num(n)} ${word(n, one, few, many)}`;
 
 export function change(v) {
   if (v === null || v === undefined) return '–';
   const n = Number(v) * 100;
-  return `${n > 0 ? '+' : n < 0 ? '−' : ''}${Math.abs(n).toFixed(1).replace('.', ',')} %`;
+  return `${n > 0 ? '+' : n < 0 ? '−' : ''}${decimal(Math.abs(n).toFixed(1))} %`;
 }
 
 export function formatDate(value) {
@@ -53,6 +73,15 @@ export function formatDate(value) {
 }
 
 export const shortDate = (value) => formatDate(value).slice(0, 5);
+// «сентябрь 2026» для месячных показателей
+export const monthYear = (value) => new Date(`${String(value).slice(0, 10)}T00:00:00`).toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' }).replace(/ г\.$/, '');
+
+// Подписи оси времени. ECharts читает «2026-12-01» как полночь по местному времени, поэтому день берётся местный:
+// через UTC восточнее Гринвича получался предыдущий
+const MONTHS = ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+const two = (n) => String(n).padStart(2, '0');
+export const axisDay = (ms) => { const d = new Date(ms); return `${two(d.getDate())}.${two(d.getMonth() + 1)}`; };
+export const axisMonth = (ms) => { const d = new Date(ms); return d.getMonth() ? MONTHS[d.getMonth()] : String(d.getFullYear()); };
 
 export function bytes(n) {
   if (n === null || n === undefined) return '–';

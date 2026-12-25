@@ -77,7 +77,7 @@ runs = eng.get("/api/etl/runs?source=cbr_key_rate").json()
 check("журнал загрузок", len(runs) == 3 and runs[0]["requested_by"] == "eng")
 check("логи загрузчиков доступны", eng.get("/api/etl/logs?level=INFO").status_code == 200)
 check("системный журнал доступен", len(eng.get("/api/etl/system-log").json()["lines"]) > 0)
-audit = admin.get("/api/admin/audit").json()
+audit = admin.get("/api/admin/audit").json()["rows"]
 check("запуски попадают в аудит", any(a["action"] == "run.started" for a in audit))
 
 print(f"\nИтого: {sum(results)}/{len(results)}")

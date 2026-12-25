@@ -81,6 +81,13 @@ language sql stable as $$
     select nullif(current_setting('dpo.user_id', true), '')::bigint;
 $$;
 
+-- Текст для поиска: нижний регистр, ё как е. В локали C lower() и ilike кириллицу не меняют,
+-- поэтому «москва» не находила «Москва». Та же свёртка в Python – text.fold_case
+create or replace function mart.fold_case(p_text text) returns text
+language sql immutable parallel safe as $$
+    select translate(lower(p_text), 'АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯё', 'абвгдеежзийклмнопрстуфхцчшщъыьэюяе');
+$$;
+
 -- Профессия по названию вакансии без уточнений в скобках, разряда и доли ставки.
 -- Кириллица переводится в нижний регистр через translate, так как в локали C lower() её не обрабатывает
 create or replace function mart.profession_name(p_job text) returns text
