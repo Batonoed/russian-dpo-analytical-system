@@ -106,3 +106,6 @@ set PYTHONPATH=src
 
 Техническое описание – [docs/architecture/technical_overview.md](docs/architecture/technical_overview.md),
 работа конвейера – [docs/architecture/etl_pipeline.md](docs/architecture/etl_pipeline.md).
+
+Данные и расчёты к статье об обеспеченности субъектов местным обучением –
+[docs/research/training_coverage](docs/research/training_coverage/README.md).
