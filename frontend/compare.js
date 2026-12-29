@@ -1,7 +1,7 @@
 // Вкладка «Сравнение»: до четырёх субъектов рядом и типичный субъект (медиана).
 import { ref, computed, watch, onMounted, nextTick } from '/static/vendor/vue.esm-browser.prod.js';
 import { api, latest } from '/static/api.js';
-import { themeColors, useChart, axisStyle, axisDay, num, percent, place, change, formatDate } from '/static/charts.js';
+import { themeColors, useChart, axisStyle, axisDay, timeLabels, num, percent, place, change, formatDate } from '/static/charts.js';
 import { Help } from '/static/ui.js';
 import { readRoute, writeRoute } from '/static/route.js';
 import { onThemeChange } from '/static/theme.js';
@@ -90,14 +90,14 @@ export const CompareTab = {
         ? { markArea: { silent: true, itemStyle: { color: c.muted, opacity: 0.13 }, label: { color: c.muted, position: 'insideTop' },
             data: [[{ name: 'неполные данные', xAxis: 'min' }, { xAxis: startDay }]] } } : {};
       drawWeekly({
-        animation: false, grid: { left: 44, right: narrow ? 16 : 150, top: 40, bottom: 28 },
+        animation: false, grid: { left: 44, right: narrow ? 16 : 150, top: 56, bottom: 28 },
         legend: { top: 0, type: 'scroll', textStyle: { color: c.text }, pageTextStyle: { color: c.muted } },
         tooltip: { trigger: 'axis', formatter: (points) => {
           const from = new Date(points[0].value[0]);
           return [`с ${formatDate(points[0].value[0])} по ${axisDay(from.getTime() + 6 * 864e5)}`,
             ...points.map((p) => `${p.marker}${p.seriesName} ${p.value[1] === null ? '–' : num(p.value[1], 1) + ' %'}`)].join('<br>');
         } },
-        xAxis: { type: 'time', ...ax, splitLine: { show: false }, axisLabel: { color: c.muted, formatter: axisDay } },
+        xAxis: { type: 'time', ...ax, splitLine: { show: false }, axisLabel: timeLabels(c.muted) },
         yAxis: { type: 'value', name: '%', ...ax },
         series: [line('Типичный субъект', d.typical.weekly, { color: c.muted, type: 'dashed' }, restored),
           ...items.value.map((r) => line(short(r.name), r.weekly, { color: color[r.slot] }))],

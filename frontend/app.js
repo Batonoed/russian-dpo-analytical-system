@@ -519,7 +519,11 @@ createApp({
         state.value = 'app';
       } catch (e) {
         if (e instanceof ApiError && e.status === 401) { state.value = 'login'; return; }
-        message.value = e.message; state.value = 'error';
+        // Пока база восстанавливается из копии, экран проверяет её сам и открывается без обновления страницы
+        const restoring = e instanceof ApiError && e.status === 503;
+        message.value = restoring ? e.message : `Не удалось подключиться к серверу. ${e.message}`;
+        state.value = 'error';
+        if (restoring) setTimeout(init, 5000);
       }
     }
     function signedIn(user) { me.value = user; notice.value = ''; state.value = 'app'; }
@@ -538,7 +542,7 @@ createApp({
   },
   template: `
     <div v-if="state === 'loading'" class="center-screen muted">Загрузка…</div>
-    <div v-else-if="state === 'error'" class="center-screen"><div class="card">Не удалось подключиться к серверу. {{ message }}</div></div>
+    <div v-else-if="state === 'error'" class="center-screen"><div class="card">{{ message }}</div></div>
     <SetupView v-else-if="state === 'setup'" @done="signedIn" />
     <LoginView v-else-if="state === 'login'" :notice="notice" @done="signedIn" @guest="openGuest" />
     <GuestView v-else-if="state === 'guest'" @login="closeGuest" />

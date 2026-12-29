@@ -19,6 +19,7 @@ from dpo_monitor import paths, reports
 from dpo_monitor.api.deps import CurrentUser, require_role
 from dpo_monitor.api.etl import run_title
 from dpo_monitor.db.pool import connection
+from dpo_monitor.db.sizes import table_sizes
 from dpo_monitor.etl import service
 from dpo_monitor.etl.vacancy_rules import RULES_QUALITY, RULES_VERSION
 from dpo_monitor.etl.runner import INTERRUPTED
@@ -501,17 +502,7 @@ def ops(days: int = Query(30, ge=7, le=180), user: CurrentUser = Depends(enginee
         forecast_targets = conn.execute("select code, name from mart.forecast_targets order by sort_order").fetchall()
         refreshes = conn.execute(
             "select finished_at, duration_ms from meta.mart_refreshes order by id desc limit 30").fetchall()
-        # На pg_database_size у групповых ролей нет прав, считается объём таблиц
-        storage = conn.execute(
-            """select coalesce(sum(pg_total_relation_size(c.oid)), 0)::bigint as db_bytes
-                 from pg_class c join pg_namespace n on n.oid = c.relnamespace
-                where c.relkind in ('r', 'm') and n.nspname in ('app', 'raw', 'stg', 'core', 'mart', 'meta')""").fetchone()
-        tables = conn.execute(
-            # Оценка планировщика (pg_class.reltuples). Счётчик n_live_tup обнуляется после аварийной остановки сервера
-            f"""select n.nspname || '.' || c.relname as name, {ROWS_ESTIMATE} as rows, pg_total_relation_size(c.oid) as bytes
-                  from pg_class c join pg_namespace n on n.oid = c.relnamespace
-                 where c.relkind in ('r', 'm') and n.nspname in ('raw', 'stg', 'core', 'mart', 'meta')
-                 order by pg_total_relation_size(c.oid) desc limit 8""").fetchall()
+        sizes = table_sizes(conn)
 
     alerts = []
     try:
@@ -592,7 +583,7 @@ def ops(days: int = Query(30, ge=7, le=180), user: CurrentUser = Depends(enginee
         },
         "forecast_runs": list(reversed(forecast_runs)), "forecast_targets": forecast_targets, "collector": collector,
         "mart_refreshes": list(reversed(refreshes)),
-        "storage": {"db_bytes": storage["db_bytes"], "files": _files_size(), "tables": tables,
+        "storage": {"db_bytes": sizes["total"], "files": _files_size(), "tables": sizes["tables"][:8],
                     "disk_free": disk.free, "disk_total": disk.total},
     }
 

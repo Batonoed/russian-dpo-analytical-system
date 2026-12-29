@@ -29,20 +29,23 @@ def try_login(user, password):
     return client if ok else None
 
 
-def wait_job(client, timeout=2400):
-    """Ждёт окончания работы, ошибки запросов во время восстановления не считаются сбоем."""
+def wait_job(client, timeout=2400, answers=None):
+    """Ждёт окончания работы. answers – коды и сообщения, которые система давала в это время."""
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
         try:
-            job = client.get("/api/admin/backups").json().get("job")
+            response = client.get("/api/admin/backups")
+            if answers is not None:
+                answers.add((response.status_code, response.json().get("detail")))
+            job = response.json().get("job")
             if job:
                 last = job
                 if job["status"] != "running":
                     return job
-        except Exception:  # noqa: BLE001 – пул закрыт на время восстановления
+        except Exception:  # noqa: BLE001 – соединение могло оборваться
             pass
-        time.sleep(3)
+        time.sleep(0.5 if answers is not None else 3)
     return last or {"status": "timeout", "message": "не дождались"}
 
 
@@ -81,9 +84,12 @@ check("выход за пределы папки не проходит", admin.g
 users_before = len(admin.get("/api/admin/users").json())
 r = admin.post(f"/api/admin/backups/{name}/restore")
 check("восстановление запускается", r.status_code == 202, r.text[:200])
-started = time.time()
-job = wait_job(admin)
+started, answers = time.time(), set()
+job = wait_job(admin, answers=answers)
 check("восстановление завершилось успехом", job["status"] == "success", str(job))
+check("пока база пересоздаётся, система об этом сообщает",
+      any(code == 503 and "Идёт восстановление" in (text or "") for code, text in answers)
+      and not any(code == 500 for code, _ in answers), str(answers))
 print(f"     восстановление заняло {time.time() - started:.0f} с")
 
 check("учётные записи на месте", len(admin.get("/api/admin/users").json()) == users_before)

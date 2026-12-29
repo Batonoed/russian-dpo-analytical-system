@@ -2,7 +2,7 @@
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from '/static/vendor/vue.esm-browser.prod.js';
 import { api, formatDateTime, latest } from '/static/api.js';
 import { Help } from '/static/ui.js';
-import { themeColors, useChart, axisDay, axisMonth, gain, formatDate, monthYear, percent } from '/static/charts.js';
+import { themeColors, useChart, axisDay, axisMonth, timeLabels, gain, formatDate, monthYear, percent } from '/static/charts.js';
 import { initial, writeRoute } from '/static/route.js';
 import { onThemeChange } from '/static/theme.js';
 
@@ -142,7 +142,7 @@ export const ForecastTab = {
         legend: { top: 0, type: 'scroll', textStyle: { color: c.text }, pageTextStyle: { color: c.muted },
                   data: series.map(s => s.name).filter(n => n !== 'interval-low') },
         tooltip: { trigger: 'axis', valueFormatter: v => v === undefined || v === null ? '–' : Number(v).toLocaleString('ru-RU', { maximumFractionDigits: isMonthly.value ? 2 : 0 }) },
-        xAxis: { type: 'time', axisLabel: { color: c.muted, formatter: isMonthly.value ? axisMonth : axisDay }, axisLine: { lineStyle: { color: c.border } } },
+        xAxis: { type: 'time', axisLabel: timeLabels(c.muted, isMonthly.value ? axisMonth : axisDay), axisLine: { lineStyle: { color: c.border } } },
         yAxis: { type: 'value', name: d.target.unit, nameGap: 14, scale: isMonthly.value, nameTextStyle: { color: c.muted, align: 'left' }, axisLabel: { color: c.muted, formatter: (v) => fmt(v, 2) }, splitLine: { lineStyle: { color: c.border } } },
         markLine: undefined,
         series: series.map((s, i) => i === 0 && view.value === 'backtest' ? { ...s, markLine: { symbol: 'none', label: { formatter: 'точка отсчёта', color: c.muted }, lineStyle: { color: c.muted, type: 'dotted' }, data: [{ xAxis: origin.value }] } } : s),

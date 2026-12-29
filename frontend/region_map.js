@@ -108,6 +108,17 @@ export function loadShapes() {
   return shapes;
 }
 
+// Место карты в блоке и увеличение европейской части. Стороны заданы в км контуров (вся страна и её запад): карта
+// вписывается целиком и не растягивается под размер окна. Снизу остаётся полоса для шкалы
+const COUNTRY = [8230, 4410];
+const EUROPE = [3600, 2600];
+export function mapBox(width, height) {
+  const [w, h] = [Math.max(width - 16, 1), Math.max(height - 48, 1)];
+  const scale = ([x, y]) => Math.min(w / x, h / y);
+  const size = COUNTRY.map((km) => km * scale(COUNTRY));
+  return { left: 8 + (w - size[0]) / 2, top: 8 + (h - size[1]) / 2, width: size[0], height: size[1], zoom: scale(EUROPE) / scale(COUNTRY) };
+}
+
 function mapOption(regions, metricKey, chosenCode, europe, center, el) {
   const c = themeColors();
   const metric = METRICS[metricKey];
@@ -128,9 +139,7 @@ function mapOption(regions, metricKey, chosenCode, europe, center, el) {
     if (r.code === chosenCode) Object.assign(item, { selected: true, select: { label: { show: false }, itemStyle: { areaColor: known ? colorOf(v, scale) : c.surface, borderColor: c.text, borderWidth: 2.5, shadowColor: c.accent, shadowBlur: 22 } } });
     return item;
   };
-  // Размеры в км: вся страна 8200 × 4400, европейская часть 3600 × 2600
-  const [w, h] = [el.clientWidth - 16, el.clientHeight - 48];
-  const europeZoom = Math.min(w / 3600, h / 2600) / Math.min(w / 8200, h / 4400);
+  const { zoom, ...box } = mapBox(el.clientWidth, el.clientHeight);
   return {
     animation: false,
     tooltip: { trigger: 'item', confine: true, formatter: (p) => {
@@ -142,15 +151,15 @@ function mapOption(regions, metricKey, chosenCode, europe, center, el) {
       return [`<b>${r.name}</b>`, first && `<b>${first}</b>`, ...rest].filter(Boolean).join('<br>');
     } },
     visualMap: {
-      type: 'continuous', calculable: false, hoverLink: false, backgroundColor: c.surface, padding: [6, 12], orient: 'horizontal', left: 'center', bottom: 0, itemHeight: 160, itemWidth: 12,
+      type: 'continuous', calculable: false, hoverLink: false, backgroundColor: c.surface, padding: [6, 12], orient: 'horizontal', left: 'center', bottom: 0, itemHeight: Math.min(160, Math.max(60, el.clientWidth - 210)), itemWidth: 12,
       min: low, max: high, textStyle: { color: c.muted },
       text: metric.ratio ? ['×8 и больше', '÷8 и меньше'] : [`${metric.format(high)} и больше`, '0'],
       inRange: { color: colors },
       outOfRange: { color: c.surface },
     },
     series: [{ type: 'map', map: 'regions', aspectScale: 1, roam: 'move',
-      zoom: europe ? europeZoom : 1, center: center || (europe ? [-3150, 1450] : undefined), selectedMode: 'single',
-      top: 8, bottom: 40, left: 8, right: 8, label: { show: false },
+      zoom: europe ? zoom : 1, center: center || (europe ? [-3150, 1450] : undefined), selectedMode: 'single',
+      ...box, label: { show: false },
       emphasis: { label: { show: false }, itemStyle: { areaColor: 'inherit', borderColor: c.text, borderWidth: 2 } },  // цвет шкалы под курсором остаётся
       itemStyle: { areaColor: c.surface, borderColor: c.muted, borderWidth: 0.5 }, data: rows.map(area) }],
   };
@@ -170,7 +179,7 @@ const RegionMap = {
     let spot = '';                // субъект из топа, на котором откроется подсказка
     let center = null;            // сдвиг карты мышью или к субъекту из топа
     let chart = null;
-    const draw = useChart(el);
+    const draw = useChart(el, () => render());
     async function render() {
       try { await loadShapes(); error.value = ''; } catch { error.value = 'Контуры субъектов не загрузились. Обновите страницу'; return; }
       await nextTick();

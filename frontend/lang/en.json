@@ -2335,6 +2335,7 @@
   "Текущий пароль указан неверно": "The current password is wrong",
   "Недопустимый логин": "Invalid login",
   "Внутренняя ошибка сервера. Подробности в журнале.": "Internal server error. Details are in the log.",
+  "Идёт восстановление из копии. Система вернётся через несколько минут.": "Restoring from a backup. The system will be back in a few minutes.",
   "Файл не найден": "File not found",
   "Неверный логин или пароль": "Wrong login or password",
   "Логин должен содержать 3–64 символа (латинские буквы, цифры, точка, дефис, подчёркивание)": "The login must contain 3–64 characters (Latin letters, digits, dot, hyphen, underscore)",

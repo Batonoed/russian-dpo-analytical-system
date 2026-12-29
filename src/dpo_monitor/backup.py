@@ -21,6 +21,7 @@ from psycopg.types.json import Jsonb
 from dpo_monitor import __version__, paths
 from dpo_monitor.db import embedded, migrate, pool
 from dpo_monitor.db.embedded import EXE, NO_WINDOW, SUPERUSER
+from dpo_monitor.db.sizes import forget, table_sizes
 from dpo_monitor.etl import service as etl_service
 from dpo_monitor.settings import get_settings
 
@@ -54,6 +55,12 @@ def job() -> dict | None:
 def busy() -> bool:
     with _lock:
         return bool(_job) and _job["status"] == "running"
+
+
+def restoring() -> bool:
+    """База пересоздаётся из копии, запросы к ней в это время не выполняются."""
+    with _lock:
+        return bool(_job) and _job["status"] == "running" and _job["kind"] == "restore"
 
 
 def _start_job(kind: str, login: str, name: str | None = None) -> None:
@@ -176,6 +183,7 @@ def _resume_services() -> list[str]:
     applied = migrate.apply_scripts(pg, database)
     pool.close_pool()
     pool.open_pool(pg.dsn(database))
+    forget()
     etl_service.start(applied)
     return applied
 
@@ -288,13 +296,9 @@ def start_restore(name: str, login: str) -> None:
 
 
 def database_size() -> int | None:
-    """Объём таблиц приложения (на pg_database_size у групповых ролей нет прав)."""
+    """Объём таблиц приложения."""
     try:
         with pool.connection("admin") as conn:
-            return conn.execute(
-                """select coalesce(sum(pg_total_relation_size(c.oid)), 0)::bigint as size
-                     from pg_class c join pg_namespace n on n.oid = c.relnamespace
-                    where c.relkind in ('r', 'm') and n.nspname in ('app', 'raw', 'stg', 'core', 'mart', 'meta')"""
-            ).fetchone()["size"]
+            return table_sizes(conn)["total"]
     except Exception:  # noqa: BLE001 – пул закрыт на время восстановления
         return None

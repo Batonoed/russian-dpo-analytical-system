@@ -2,7 +2,7 @@
 import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from '/static/vendor/vue.esm-browser.prod.js';
 import { api, cronText, formatDateTime, formatMark, latest } from '/static/api.js';
 import { withZone } from '/static/time.js';
-import { themeColors, useChart, axisStyle, axisDay, num, percent, place, plural, change, gain, formatDate, monthYear, shortDate, bytes, hours } from '/static/charts.js';
+import { themeColors, useChart, axisStyle, timeLabels, num, percent, place, plural, change, gain, formatDate, monthYear, shortDate, bytes, hours } from '/static/charts.js';
 import { initial, writeRoute } from '/static/route.js';
 import { StatusBadge, formatDuration } from '/static/etl.js';
 import { PkUploadDialog } from '/static/pk_upload.js';
@@ -134,7 +134,7 @@ export const SubjectDashboardTab = {
             return [`${formatDate(start)} – ${formatDate(end)}`, ...items.filter(i => i.value[1] !== null && i.value[1] !== undefined)
               .map(i => `${i.marker}${i.seriesName} ${num(i.value[1], i.seriesName.includes('%') ? 1 : 0)}`)].join('<br>');
           } },
-        xAxis: { type: 'time', ...ax, splitLine: { show: false }, axisLabel: { color: c.muted, formatter: axisDay } },
+        xAxis: { type: 'time', ...ax, splitLine: { show: false }, axisLabel: timeLabels(c.muted) },
         yAxis: [{ type: 'value', name: 'вакансий в неделю', ...ax, nameTextStyle: { color: c.muted, align: 'left', padding: [0, 0, 0, -48] } }, { type: 'value', name: '%', ...ax, splitLine: { show: false } }],
         series,
       });

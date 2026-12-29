@@ -178,6 +178,7 @@ td.details { font-family: Consolas, monospace; font-size: 12px; max-width: 360px
 
 /* Конвейер */
 code { font-family: Consolas, monospace; font-size: 13px; }
+dd code { overflow-wrap: anywhere; }
 .text-danger { color: var(--danger); }
 .text-warning { color: var(--warn); }
 tr.disabled td { opacity: .55; }
@@ -448,7 +449,7 @@ th.clickable { cursor: pointer; user-select: none; }
   :root[data-theme] {
     --bg: #ffffff; --surface: #ffffff; --text: #000000; --muted: #444444; --border: #999999; --accent: #1f6feb;
   }
-  .tabs, .topbar button, .user button, .filters button, .filters a.button, .segmented, .inline-select select, .page-bar, .table-find, .drawer,
+  .tabs, .topbar button, .user button, .filters button, .filters a.button, .segmented, .inline-select, .page-bar, .table-find, .drawer,
   .buttons, .section-head button, .section-head a.button, .help, .notice, .theme-toggle, .settings-menu { display: none !important; }
   body { background: #fff; }
   .shell { min-height: auto; }
@@ -545,7 +546,7 @@ details.more > :not(summary) { margin-top: 6px; }
 .map-layout { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 16px; align-items: start; }
 .map-layout .card { margin: 0; }
 /* Карта занимает всю высоту окна, на узком экране остаётся обычной */
-.chart.map { height: 460px; }
+.chart.map { height: clamp(300px, 62vw, 460px); }
 @media (min-width: 901px) {
   .shell:has(.region-map-tab) { height: 100vh; min-height: 620px; grid-template-rows: auto minmax(0, 1fr); }
   .content:has(.region-map-tab), .region-map-tab, .region-map-tab .map-layout > .card { display: flex; flex-direction: column; min-height: 0; }
@@ -582,6 +583,13 @@ table.compare b { font-size: 18px; font-weight: 600; font-variant-numeric: tabul
 .compare-name a:hover { text-decoration: underline; }
 .compare-name button { flex: none; margin-left: auto; width: 26px; height: 26px; padding: 0; line-height: 1; border: none; background: none; color: var(--muted); font-size: 18px; }
 .compare-name button:hover { color: var(--danger); }
+/* В узком столбце название занимает свою строку, крестик остаётся в углу */
+@media (max-width: 1100px) {
+  .compare-name { flex-wrap: wrap; gap: 0 8px; }
+  .compare-name a { order: 1; flex: 1 0 100%; }
+  table.compare { min-width: 760px; }
+  table.compare thead th { font-size: 14px; }
+}
 .chart.compare-kinds { height: 460px; }
 
 /* Выбор периода по календарю */

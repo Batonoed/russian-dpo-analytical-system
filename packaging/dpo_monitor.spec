@@ -42,6 +42,9 @@ a = Analysis(
     excludes=["tkinter", "pytest", "PyInstaller", "pgserver", "matplotlib", "IPython", "notebook"],
     noarchive=False,
 )
+# Системные библиотеки есть в Windows 10 и 11. PyInstaller копирует их из первой папки PATH, где они нашлись
+# (Poppler, Java), и состав поставки зависел бы от программ на компьютере разработчика
+a.binaries = [b for b in a.binaries if not b[0].lower().startswith(("api-ms-win-", "ucrtbase."))]
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz,

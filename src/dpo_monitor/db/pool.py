@@ -24,6 +24,10 @@ DB_ROLES = {
 _pool: ConnectionPool | None = None
 
 
+class PoolClosed(RuntimeError):
+    """База ещё не открыта или закрыта на время восстановления из копии."""
+
+
 def _reset(conn: psycopg.Connection) -> None:
     # Вне транзакции, иначе соединение вернётся в пул в состоянии INTRANS
     conn.autocommit = True
@@ -53,7 +57,7 @@ def close_pool() -> None:
 def connection(role: str) -> Iterator[psycopg.Connection]:
     """Транзакция от имени роли, фиксируется при выходе без исключений."""
     if _pool is None:
-        raise RuntimeError("Пул подключений не открыт")
+        raise PoolClosed("Пул подключений не открыт")
     with _pool.connection() as conn:
         conn.execute(sql.SQL("set role {}").format(sql.Identifier(DB_ROLES[role])))
         yield conn

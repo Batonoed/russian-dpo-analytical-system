@@ -30,7 +30,7 @@ export const BackupTab = {
         if (!autoLoaded) { Object.assign(auto, data.value.auto); autoLoaded = true; }
       } catch (e) {
         // Во время восстановления база недоступна, опрос продолжается
-        if (running.value) unreachable.value = true; else error.value = e.message;
+        if (running.value || e.status === 503) unreachable.value = true; else error.value = e.message;
       }
       schedule();
     }

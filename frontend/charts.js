@@ -9,10 +9,17 @@ export function themeColors(el = document.documentElement) {
   return { text: v('--text'), surface: v('--surface'), muted: v('--muted'), border: v('--border'), accent: v('--accent'), danger: v('--danger'), ok: v('--ok'), more: v('--more'), warn: v('--warn'), training: v('--training'), second: v('--second') || '#9fb3c8' };
 }
 
-// График создаётся при первой отрисовке и уничтожается вместе с компонентом
-export function useChart(elRef) {
+// График создаётся при первой отрисовке и уничтожается вместе с компонентом. onSize – перерисовка, если настройки
+// зависят от размера
+export function useChart(elRef, onSize = null) {
   let chart = null;
-  const onResize = () => chart && chart.resize();
+  const onResize = () => {
+    if (!chart) return;
+    const el = chart.getDom();
+    const changed = chart.getWidth() !== el.clientWidth || chart.getHeight() !== el.clientHeight;
+    chart.resize();
+    if (changed && onSize && el.clientWidth && el.clientHeight) onSize();
+  };
   // Размер меняется не только вместе с окном: карточка растягивается до соседней, схема – до числа узлов
   const observer = new ResizeObserver(onResize);
   onMounted(() => window.addEventListener('resize', onResize));
@@ -93,6 +100,8 @@ const MONTHS = ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'и�
 const two = (n) => String(n).padStart(2, '0');
 export const axisDay = (ms) => { const d = new Date(ms); return `${two(d.getDate())}.${two(d.getMonth() + 1)}`; };
 export const axisMonth = (ms) => { const d = new Date(ms); return d.getMonth() ? MONTHS[d.getMonth()] : String(d.getFullYear()); };
+// Из соседних подписей, которым не хватает места, остаётся одна. Отступы не дают им стоять вплотную
+export const timeLabels = (color, formatter = axisDay) => ({ color, formatter, hideOverlap: true, padding: [0, 6] });
 
 export function bytes(n) {
   if (n === null || n === undefined) return '–';

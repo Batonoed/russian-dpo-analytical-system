@@ -4,14 +4,17 @@ from __future__ import annotations
 import logging
 import re
 
+import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from dpo_monitor import __version__, paths
+from dpo_monitor import backup as backup_job
 from dpo_monitor.api import admin, auth, backup, dashboards, data, etl, forecast, guest, marker_review, pk, quality
 from dpo_monitor.api.deps import csrf_protect
 from dpo_monitor.api.translate import english_module
+from dpo_monitor.db.pool import PoolClosed
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +42,15 @@ def create_app() -> FastAPI:
     async def unhandled(request: Request, exc: Exception) -> JSONResponse:
         log.exception("Необработанная ошибка в запросе %s %s", request.method, request.url.path)
         return JSONResponse({"detail": "Внутренняя ошибка сервера. Подробности в журнале."}, status_code=500)
+
+    @app.exception_handler(PoolClosed)
+    @app.exception_handler(psycopg.OperationalError)
+    @app.exception_handler(psycopg.InterfaceError)
+    async def no_database(request: Request, exc: Exception) -> JSONResponse:
+        if not backup_job.restoring():
+            return await unhandled(request, exc)
+        return JSONResponse({"detail": "Идёт восстановление из копии. Система вернётся через несколько минут."},
+                            status_code=503, headers={"Retry-After": "10"})
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
